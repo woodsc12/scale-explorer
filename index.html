@@ -1,0 +1,841 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--
+  Content Security Policy: an allowlist of where this page may load from and connect to.
+  'unsafe-inline' covers the inline <script>/<style>; 'wasm-unsafe-eval' lets MediaPipe compile WebAssembly.
+-->
+<meta http-equiv="Content-Security-Policy" content="
+  default-src 'none';
+  script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://unpkg.com/three@0.158.0/ https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/;
+  connect-src https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/ https://storage.googleapis.com/mediapipe-models/hand_landmarker/ 127.0.0.1:* localhost:*;
+  style-src 'unsafe-inline';
+  img-src data:;
+  media-src blob: mediastream:;
+  base-uri 'none';
+  form-action 'none';
+">
+<title>Scale Explorer</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  canvas { display: block; }
+  #fps {
+    position: fixed; top: 8px; left: 8px; padding: 4px 8px;
+    font: 12px monospace; color: #fff; background: rgba(0, 0, 0, 0.5);
+    pointer-events: none;
+  }
+  #level-name {
+    position: fixed; bottom: 24px; left: 0; right: 0; text-align: center;
+    font: 500 22px system-ui, sans-serif; color: #fff;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
+    pointer-events: none;
+  }
+  #input-toggle {
+    position: fixed; right: 12px; bottom: 20px; padding: 8px 12px; cursor: pointer;
+    font: 14px system-ui, sans-serif; color: #fff; background: rgba(0, 0, 0, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.3); border-radius: 6px;
+  }
+  #input-toggle:disabled { cursor: wait; opacity: 0.6; }
+  #toast {
+    position: fixed; bottom: 72px; left: 50%; transform: translateX(-50%); padding: 8px 14px;
+    font: 14px system-ui, sans-serif; color: #fff; background: rgba(0, 0, 0, 0.8);
+    border-radius: 6px; pointer-events: none; opacity: 0; transition: opacity 0.3s;
+  }
+  #hands-status {
+    position: fixed; top: 8px; right: 8px; width: 150px; padding: 6px 8px;
+    font: 13px system-ui, sans-serif; background: rgba(0, 0, 0, 0.55); pointer-events: none;
+  }
+  #hands-status .track { position: relative; height: 3px; margin-top: 6px; background: rgba(255, 255, 255, 0.25); }
+  #hands-status .fill { position: absolute; top: 0; height: 100%; background: #fff; }
+</style>
+</head>
+<body>
+<div id="fps">-- FPS</div>
+<div id="level-name"></div>
+<button id="input-toggle" type="button">🖐 Use Hands</button>
+<div id="toast" role="status"></div>
+
+<script type="module">
+import * as THREE from 'https://unpkg.com/three@0.158.0/build/three.module.js';
+
+// ───────────────────────────── Config ─────────────────────────────
+const MAX_DELTA = 0.1;            // seconds; stops huge jumps after a background tab
+const ZOOM_SPEED = 2.5;           // transition progress per second at zoomIntent = 1
+const NOTCH_PIXELS = 100;         // typical deltaY of one mouse-wheel click
+const NOTCHES_PER_LEVEL = 3;
+const EMA_ALPHA = 0.15;           // per 60fps frame
+const DEAD_ZONE = 0.05;           // applies to accumulated progress
+const QUIET_BEFORE_DECAY = 0.5;   // seconds
+const DECAY_DURATION = 0.3;       // seconds
+const CAMERA_Z = 8;
+const OUTGOING_TRAVEL = 7;        // camera push into the level being left
+const INCOMING_TRAVEL = 6;        // camera approach toward the level being entered
+const OUTGOING_SCALE = 4;         // outer level grows 1x → 4x
+const INCOMING_SCALE = 0.2;       // inner level grows 0.2x → 1x
+const TRANSITION_RESOLUTION = 0.5; // render target size relative to the canvas, while moving
+const SHARPEN_AFTER = 0.3;        // seconds without input before a held blend goes full size
+const DETAIL_FADE = 0.5;          // seconds for the skin detail to fade in
+
+const clamp = THREE.MathUtils.clamp;
+const rand = THREE.MathUtils.randFloat;
+const randSpread = THREE.MathUtils.randFloatSpread;
+
+// Removes a level's objects and frees their GPU resources.
+function disposeLevel(root, textures) {
+  root.traverse((object) => {
+    object.geometry?.dispose();
+    object.material?.dispose();
+    if (object.isInstancedMesh) object.dispose();
+  });
+  root.clear();
+  for (const texture of textures) texture.dispose();
+}
+
+// ──────────────────────── Procedural textures ─────────────────────
+// Canvases are built once, in short slices so the page stays responsive, then cached.
+// Each level entry makes (and later disposes) its own textures from them.
+const canvasCache = new Map();
+
+async function inSlices(count, work) {
+  let start = performance.now();
+  for (let i = 0; i < count; i++) {
+    work(i);
+    if (performance.now() - start > 10) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      start = performance.now();
+    }
+  }
+}
+
+async function buildCanvas(key, size, shade) {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const context = canvas.getContext('2d');
+  const image = context.createImageData(size, size);
+  await inSlices(size, (y) => {
+    for (let x = 0; x < size; x++) {
+      const [r, g, b] = shade(x / size, y / size);
+      image.data.set([r, g, b, 255], (y * size + x) * 4);
+    }
+  });
+  context.putImageData(image, 0, 0);
+  canvasCache.set(key, canvas);
+}
+
+function makeTexture(key, repeatX, repeatY) {
+  const texture = new THREE.CanvasTexture(canvasCache.get(key));
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+  texture.repeat.set(repeatX, repeatY);
+  texture.anisotropy = 4;
+  return texture;
+}
+
+// Deterministic 0–1 value for a lattice point, wrapped so that textures tile seamlessly.
+function hash(x, y, period, seed) {
+  const n = Math.sin(((x + period) % period) * 127.1 + ((y + period) % period) * 311.7 + seed * 74.7) * 43758.5453;
+  return n - Math.floor(n);
+}
+
+function valueNoise(u, v, period, seed) {
+  const x = u * period, y = v * period;
+  const xi = Math.floor(x), yi = Math.floor(y);
+  const fx = THREE.MathUtils.smoothstep(x - xi, 0, 1), fy = THREE.MathUtils.smoothstep(y - yi, 0, 1);
+  const top = THREE.MathUtils.lerp(hash(xi, yi, period, seed), hash(xi + 1, yi, period, seed), fx);
+  const bottom = THREE.MathUtils.lerp(hash(xi, yi + 1, period, seed), hash(xi + 1, yi + 1, period, seed), fx);
+  return THREE.MathUtils.lerp(top, bottom, fy);
+}
+
+// Skin microrelief: fine polygonal plateaus with shallow, rounded grooves, plus pore-like grain.
+function skinHeight(u, v) {
+  const period = 32;
+  // Warp the lookup so the grooves are irregular rather than geometric
+  const x = u * period + (valueNoise(u, v, 56, 1) - 0.5) * 0.7;
+  const y = v * period + (valueNoise(u, v, 56, 2) - 0.5) * 0.7;
+  const xi = Math.floor(x), yi = Math.floor(y);
+  let nearest = 9, second = 9;
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const cx = xi + dx, cy = yi + dy;
+      const distance = Math.hypot(cx + hash(cx, cy, period, 3) - x, cy + hash(cx, cy, period, 4) - y);
+      if (distance < nearest) {
+        second = nearest;
+        nearest = distance;
+      } else if (distance < second) second = distance;
+    }
+  }
+  const ridge = THREE.MathUtils.smoothstep(second - nearest, 0, 0.55); // wide ramp: rounded ridges
+  const micro = valueNoise(u, v, period * 2, 6) - 0.5;
+  return clamp(1 - 0.4 * (1 - ridge) + 0.3 * micro, 0, 1);
+}
+
+// The height field is computed once and shared by the colour and bump maps.
+const SKIN_SIZE = 768;
+const skinHeights = new Float32Array(SKIN_SIZE * SKIN_SIZE);
+const skinSample = (u, v) => skinHeights[Math.round(v * SKIN_SIZE) * SKIN_SIZE + Math.round(u * SKIN_SIZE)];
+
+const SKIN_DEEP = [0xd4, 0x96, 0x7e];
+const SKIN_LIGHT = [0xe8, 0xb4, 0xa0];
+const skinColorShade = (u, v) => {
+  const groove = THREE.MathUtils.smoothstep(skinSample(u, v), 0.55, 1); // spans the two skin tones
+  const tone = groove * 0.8 + valueNoise(u, v, 9, 9) * 0.2; // soft patchiness
+  return SKIN_DEEP.map((deep, i) => THREE.MathUtils.lerp(deep, SKIN_LIGHT[i], tone));
+};
+const skinBumpShade = (u, v) => {
+  const h = skinSample(u, v) * 255;
+  return [h, h, h];
+};
+// Broad warm blotches, standing in for light scattered back out from under the skin
+const skinGlowShade = (u, v) => {
+  const n = valueNoise(u, v, 6, 7) * 0.65 + valueNoise(u, v, 17, 8) * 0.35;
+  const k = THREE.MathUtils.smoothstep(n, 0.3, 0.75);
+  return [90 + 165 * k, 20 + 60 * k, 12 + 30 * k];
+};
+
+let skinReady = false;
+async function buildSkinCanvases() {
+  await inSlices(SKIN_SIZE, (y) => {
+    for (let x = 0; x < SKIN_SIZE; x++) {
+      skinHeights[y * SKIN_SIZE + x] = skinHeight(x / SKIN_SIZE, y / SKIN_SIZE);
+    }
+  });
+  await buildCanvas('skin-color', SKIN_SIZE, skinColorShade);
+  await buildCanvas('skin-bump', SKIN_SIZE, skinBumpShade);
+  await buildCanvas('skin-glow', 256, skinGlowShade);
+  skinReady = true;
+}
+
+function makeBackgroundTexture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 256;
+  const context = canvas.getContext('2d');
+  const gradient = context.createRadialGradient(128, 128, 0, 128, 128, 181);
+  gradient.addColorStop(0, '#4a080d');
+  gradient.addColorStop(1, '#120103');
+  context.fillStyle = gradient;
+  context.fillRect(0, 0, 256, 256);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
+// ──────────────────────────── Geometry ────────────────────────────
+// Evans–Fung red blood cell profile (radius 1): half-thickness as a function of distance from the axis.
+function makeRedCellGeometry(radius) {
+  const C0 = 0.207, C1 = 2.003, C2 = -1.123;
+  const steps = 16;
+  const top = [];
+  for (let i = 0; i <= steps; i++) {
+    const r = Math.sin((i / steps) * Math.PI / 2); // denser samples at the steep rim
+    const half = 0.5 * Math.sqrt(Math.max(0, 1 - r * r)) * (C0 + C1 * r * r + C2 * r ** 4);
+    top.push(new THREE.Vector2(r, half));
+  }
+  const bottom = top.slice(0, -1).map((p) => new THREE.Vector2(p.x, -p.y));
+  const profile = [...bottom, ...top.reverse()]; // bottom centre → rim → top centre
+  return new THREE.LatheGeometry(profile, 24).scale(radius, radius, radius);
+}
+
+function makeWhiteCellGeometry(radius) {
+  // Seam turned away from the camera
+  const geometry = new THREE.SphereGeometry(radius, 64, 48).rotateY(-Math.PI / 2);
+  const position = geometry.attributes.position;
+  const v = new THREE.Vector3();
+  for (let i = 0; i < position.count; i++) {
+    v.fromBufferAttribute(position, i);
+    const bumps = Math.sin(v.x * 9) * Math.sin(v.y * 8 + 1) * Math.sin(v.z * 10 + 2)
+                + 0.5 * Math.sin(v.x * 17 + 3) * Math.sin(v.y * 19) * Math.sin(v.z * 15 + 1);
+    v.multiplyScalar(1 + 0.04 * bumps);
+    position.setXYZ(i, v.x, v.y, v.z);
+  }
+  geometry.computeVertexNormals();
+  return geometry;
+}
+
+// ───────────────────────────── Levels ─────────────────────────────
+const skinLevel = {
+  id: 'skin',
+  name: 'Skin Surface',
+  description: 'The outer surface of human skin.',
+  clearColor: 0x2a1712,
+
+  makeDetailMaterial() {
+    const map = makeTexture('skin-color', 18, 12);
+    map.colorSpace = THREE.SRGBColorSpace;
+    const bumpMap = makeTexture('skin-bump', 18, 12);
+    const emissiveMap = makeTexture('skin-glow', 3, 2);
+    emissiveMap.colorSpace = THREE.SRGBColorSpace;
+    this.textures.push(map, bumpMap, emissiveMap);
+    return new THREE.MeshPhysicalMaterial({
+      color: 0xffffff, // the map carries the skin tones
+      map,
+      bumpMap,
+      bumpScale: 0.03,
+      roughness: 0.8,
+      emissive: 0xffffff,
+      emissiveMap,
+      emissiveIntensity: 0.16,
+    });
+  },
+
+  setup(root) {
+    this.textures = [];
+    this.overlay = null;
+    this.needsDetail = !skinReady;
+    const surface = new THREE.Mesh(
+      new THREE.PlaneGeometry(60, 40),
+      skinReady ? this.makeDetailMaterial() : new THREE.MeshPhysicalMaterial({
+        color: 0xdfa58f, // average of the two skin tones
+        roughness: 0.8,
+        emissive: 0xb0401f,
+        emissiveIntensity: 0.16,
+      })
+    );
+    this.surface = surface;
+    surface.position.z = -0.5;
+
+    // Soft warmth, suggesting light scattered back through the skin
+    const warm = new THREE.PointLight(0xff9a60, 8.4);
+    warm.position.set(-2.5, -2, 2.5); // far enough back to spread softly
+    const key = new THREE.DirectionalLight(0xfff2e8, 1.6);
+    key.position.set(3, 4, 5);
+    const lights = [new THREE.AmbientLight(0xffe0d4, 0.9), key, warm];
+
+    this.particles = new THREE.InstancedMesh(
+      new THREE.IcosahedronGeometry(0.14, 0),
+      new THREE.MeshStandardMaterial({ color: 0xfff0e0, roughness: 0.6, flatShading: true }),
+      5
+    );
+    this.particleData = Array.from({ length: 5 }, (_, i) => ({
+      angle: (i / 5) * Math.PI * 2,
+      radius: rand(1.5, 3.2),
+      z: rand(0.5, 2.0),
+      spin: rand(0.2, 0.6),
+    }));
+    this.dummy = new THREE.Object3D();
+    this.time = 0;
+    root.add(surface, this.particles, ...lights);
+    this.update(0);
+  },
+
+  // Once the textures exist, fade a detailed copy in over the placeholder, then swap it in.
+  fadeInDetail(delta) {
+    if (!this.overlay) {
+      const material = this.makeDetailMaterial();
+      material.transparent = true;
+      material.opacity = 0;
+      this.overlay = new THREE.Mesh(this.surface.geometry, material);
+      this.overlay.position.copy(this.surface.position);
+      this.surface.parent.add(this.overlay);
+    }
+    const material = this.overlay.material;
+    material.opacity = Math.min(material.opacity + delta / DETAIL_FADE, 1);
+    if (material.opacity === 1) {
+      material.transparent = false;
+      this.surface.material.dispose();
+      this.surface.material = material;
+      this.overlay.removeFromParent();
+      this.overlay = null;
+      this.needsDetail = false;
+    }
+  },
+
+  update(delta) {
+    if (this.needsDetail && skinReady) this.fadeInDetail(delta);
+    this.time += delta;
+    this.particleData.forEach((p, i) => {
+      const angle = p.angle + this.time * 0.12;
+      this.dummy.position.set(Math.cos(angle) * p.radius * 1.4, Math.sin(angle) * p.radius * 0.8, p.z);
+      this.dummy.rotation.set(this.time * p.spin, this.time * p.spin * 0.7, 0);
+      this.dummy.updateMatrix();
+      this.particles.setMatrixAt(i, this.dummy.matrix);
+    });
+    this.particles.instanceMatrix.needsUpdate = true;
+  },
+
+  teardown(root) {
+    disposeLevel(root, this.textures);
+    this.textures = this.surface = this.overlay = this.particles = this.particleData = null;
+  },
+};
+
+const BOUNDS = { x: [-7, 7], y: [-4, 4], z: [-6, 2] };
+const CELL_COUNT = 18;
+
+const bloodLevel = {
+  id: 'blood-vessel',
+  name: 'Blood Vessel',
+  description: 'Red and white blood cells drifting in a vessel.',
+  clearColor: 0x2b0306,
+
+  setup(root, scene) {
+    this.textures = [makeBackgroundTexture()];
+    scene.background = this.textures[0];
+    scene.fog = new THREE.Fog(0x2b0306, 7, 22);
+
+    this.cells = new THREE.InstancedMesh(
+      makeRedCellGeometry(0.7),
+      new THREE.MeshStandardMaterial({
+        color: 0xcc2222, roughness: 0.4, metalness: 0.0, transparent: true, opacity: 0.85,
+      }),
+      CELL_COUNT
+    );
+    this.cellData = Array.from({ length: CELL_COUNT }, () => ({
+      position: new THREE.Vector3(rand(...BOUNDS.x), rand(...BOUNDS.y), rand(...BOUNDS.z)),
+      velocity: new THREE.Vector3(randSpread(0.6), randSpread(0.6), randSpread(0.3)),
+      rotation: new THREE.Euler(rand(0, Math.PI * 2), rand(0, Math.PI * 2), rand(0, Math.PI * 2)),
+      tumble: new THREE.Vector2(randSpread(0.9), randSpread(0.9)),
+      scale: rand(0.8, 1.2),
+    }));
+
+    this.whiteCell = new THREE.Mesh(
+      makeWhiteCellGeometry(1.1),
+      new THREE.MeshPhysicalMaterial({ color: 0xeeeedd, roughness: 0.7 })
+    );
+
+    const key = new THREE.DirectionalLight(0xffe2c4, 2.4);
+    key.position.set(4, 5, 6);
+    const fill = new THREE.DirectionalLight(0x9db8ff, 0.8);
+    fill.position.set(-6, -2, 3);
+    root.add(new THREE.AmbientLight(0xff6a6a, 0.8), key, fill);
+
+    this.dummy = new THREE.Object3D();
+    this.time = 0;
+    root.add(this.cells, this.whiteCell);
+    this.update(0);
+  },
+
+  update(delta) {
+    this.time += delta;
+    // Far-to-near order, so the translucent cells blend correctly
+    this.cellData.sort((a, b) => a.position.z - b.position.z);
+    this.cellData.forEach((cell, i) => {
+      cell.position.addScaledVector(cell.velocity, delta);
+      for (const axis of ['x', 'y', 'z']) {
+        const [min, max] = BOUNDS[axis];
+        if (cell.position[axis] < min || cell.position[axis] > max) {
+          cell.position[axis] = clamp(cell.position[axis], min, max);
+          cell.velocity[axis] *= -1;
+        }
+      }
+      cell.rotation.x += cell.tumble.x * delta;
+      cell.rotation.z += cell.tumble.y * delta;
+      this.dummy.position.copy(cell.position);
+      this.dummy.rotation.copy(cell.rotation);
+      this.dummy.scale.setScalar(cell.scale);
+      this.dummy.updateMatrix();
+      this.cells.setMatrixAt(i, this.dummy.matrix);
+    });
+    this.cells.instanceMatrix.needsUpdate = true;
+    this.whiteCell.position.set(
+      2 + Math.sin(this.time * 0.25) * 0.8,
+      0.5 + Math.cos(this.time * 0.19) * 0.6,
+      0
+    );
+  },
+
+  teardown(root) {
+    disposeLevel(root, this.textures);
+    this.textures = this.cells = this.cellData = this.whiteCell = null;
+  },
+};
+
+const LEVELS = [skinLevel, bloodLevel];
+
+// ─────────────────────────── ScrollAdapter ────────────────────────
+// Wheel events → zoomIntent. read() takes delta so smoothing is frame-rate independent.
+class ScrollAdapter {
+  pending = 0; // requested progress not yet handed to the controller
+
+  init() {
+    window.addEventListener('wheel', this.onWheel, { passive: false });
+  }
+
+  onWheel = (event) => {
+    if (event.ctrlKey) return; // leave browser zoom (and accessibility) alone
+    event.preventDefault();
+    const unit = event.deltaMode === 1 ? NOTCH_PIXELS / 3 : event.deltaMode === 2 ? NOTCH_PIXELS : 1;
+    const pixels = clamp(event.deltaY * unit, -NOTCH_PIXELS, NOTCH_PIXELS);
+    if (pixels === 0) return;
+    if (Math.sign(pixels) !== Math.sign(this.pending)) this.pending = 0; // reversal is immediate
+    this.pending = clamp(this.pending + pixels / (NOTCH_PIXELS * NOTCHES_PER_LEVEL), -1, 1);
+  };
+
+  read(delta) {
+    let zoomIntent = 0;
+    if (this.pending !== 0 && delta > 0) {
+      const alpha = 1 - Math.pow(1 - EMA_ALPHA, delta * 60);
+      // Flush the last sliver so that 3 clicks add up to a full level
+      const step = Math.abs(this.pending) < 0.001 ? this.pending : this.pending * alpha;
+      zoomIntent = clamp(step / (ZOOM_SPEED * delta), -1, 1);
+      this.pending -= zoomIntent * ZOOM_SPEED * delta;
+      if (Math.abs(this.pending) < 1e-9) this.pending = 0;
+    }
+    return { zoomIntent, pointDirection: null };
+  }
+
+  destroy() {
+    window.removeEventListener('wheel', this.onWheel);
+  }
+}
+
+// ──────────────────────────── InputRouter ─────────────────────────
+class InputRouter {
+  constructor(adapter) {
+    this.adapter = adapter;
+    adapter.init();
+  }
+  read(delta) {
+    return this.adapter.read(delta);
+  }
+  // Swaps in an adapter that has already been initialised.
+  use(adapter) {
+    this.adapter.destroy();
+    this.adapter = adapter;
+  }
+}
+
+// ─────────────────────────── ZoomController ───────────────────────
+// currentLevelIndex is always the LOWER level of the blended pair;
+// transitionProgress is the position between index and index + 1.
+class ZoomController {
+  currentLevelIndex = 0;
+  transitionProgress = 0;
+  state = 'IDLE';
+  quietTime = 0;
+  decay = null;
+
+  constructor(levelCount) {
+    this.levelCount = levelCount;
+  }
+
+  consume(zoomIntent, delta) {
+    const dt = Math.min(delta, MAX_DELTA);
+    if (zoomIntent === 0) {
+      this.settle(dt);
+      return;
+    }
+    this.quietTime = 0;
+    this.decay = null;
+
+    const step = zoomIntent * ZOOM_SPEED * dt;
+    if (this.transitionProgress === 0) {
+      if (step > 0 && this.currentLevelIndex === this.levelCount - 1) return;
+      if (step < 0) {
+        if (this.currentLevelIndex === 0) return;
+        this.currentLevelIndex -= 1;
+        this.transitionProgress = 1;
+      }
+    }
+    this.state = step > 0 ? 'ZOOMING_IN' : 'ZOOMING_OUT';
+    this.transitionProgress = clamp(this.transitionProgress + step, 0, 1);
+
+    if (this.transitionProgress >= 1 - 1e-6) this.finish(1);
+    else if (this.transitionProgress <= 1e-6) this.finish(0);
+  }
+
+  // Dead zone: a leftover near either end eases back once input has stopped.
+  settle(dt) {
+    const progress = this.transitionProgress;
+    if (progress === 0) return;
+    this.quietTime += dt;
+    if (this.quietTime < QUIET_BEFORE_DECAY) return;
+
+    if (!this.decay) {
+      if (progress < DEAD_ZONE) this.decay = { from: progress, to: 0, elapsed: 0 };
+      else if (progress > 1 - DEAD_ZONE) this.decay = { from: progress, to: 1, elapsed: 0 };
+      else return; // mid-transition: hold
+    }
+    const { from, to } = this.decay;
+    this.decay.elapsed += dt;
+    const t = Math.min(this.decay.elapsed / DECAY_DURATION, 1);
+    this.transitionProgress = THREE.MathUtils.lerp(from, to, t);
+    if (t === 1) this.finish(to);
+  }
+
+  finish(end) {
+    if (end === 1) this.currentLevelIndex += 1;
+    this.transitionProgress = 0;
+    this.state = 'IDLE';
+    this.decay = null;
+  }
+}
+
+// ──────────────────────────── SceneManager ────────────────────────
+// Everything here is a pure function of progress, so zooming out is the exact reverse.
+// The two levels have separate camera paths, so neither ever moves backwards while zooming in.
+function outgoingPose(progress) {
+  return {
+    scale: Math.pow(OUTGOING_SCALE, progress), // exponential: constant perceived zoom speed
+    cameraZ: CAMERA_Z - OUTGOING_TRAVEL * progress,
+  };
+}
+function incomingPose(progress) {
+  return {
+    scale: Math.pow(INCOMING_SCALE, 1 - progress),
+    cameraZ: CAMERA_Z + INCOMING_TRAVEL * (1 - progress) ** 2, // eases into the landing
+  };
+}
+// Share of the incoming level in the final image; the two weights always sum to 1.
+function incomingWeight(progress) {
+  const fadeOut = 1 - THREE.MathUtils.smoothstep(progress, 0.3, 0.8);
+  const fadeIn = THREE.MathUtils.smoothstep(progress, 0.2, 0.7);
+  return fadeIn / (fadeIn + fadeOut);
+}
+
+class SceneManager {
+  active = new Map(); // level → { scene, root }
+  targetScale = TRANSITION_RESOLUTION;
+  stillTime = 0;
+
+  constructor(levels) {
+    this.levels = levels;
+    this.renderer = new THREE.WebGLRenderer({ antialias: false }) // AA deferred to post-processing;
+    document.body.appendChild(this.renderer.domElement);
+    this.camera = new THREE.PerspectiveCamera(50, 1, 0.1, 100);
+
+    // HalfFloat avoids banding in dark reds
+    const options = { type: THREE.HalfFloatType };
+    this.targetA = new THREE.WebGLRenderTarget(1, 1, options);
+    this.targetB = new THREE.WebGLRenderTarget(1, 1, options);
+
+    this.blendMaterial = new THREE.ShaderMaterial({
+      uniforms: {
+        tA: { value: this.targetA.texture },
+        tB: { value: this.targetB.texture },
+        mixFactor: { value: 0 },
+      },
+      vertexShader: /* glsl */`
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = vec4(position.xy, 0.0, 1.0);
+        }`,
+      fragmentShader: /* glsl */`
+        uniform sampler2D tA;
+        uniform sampler2D tB;
+        uniform float mixFactor;
+        varying vec2 vUv;
+        void main() {
+          gl_FragColor = mix(texture2D(tA, vUv), texture2D(tB, vUv), mixFactor);
+          #include <colorspace_fragment>
+        }`,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.blendScene = new THREE.Scene();
+    this.blendScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.blendMaterial));
+    this.blendCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+    window.addEventListener('resize', () => this.resize());
+    this.resize();
+  }
+
+  resize() {
+    const { innerWidth: width, innerHeight: height } = window;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.setSize(width, height);
+    this.camera.aspect = width / height;
+    this.camera.updateProjectionMatrix();
+    this.sizeTargets();
+  }
+
+  // Targets are only used during transitions; idle levels render directly at full size.
+  sizeTargets() {
+    const size = this.renderer.getDrawingBufferSize(new THREE.Vector2());
+    size.multiplyScalar(this.targetScale).floor();
+    const width = Math.max(1, size.x);
+    const height = Math.max(1, size.y);
+    this.targetA.setSize(width, height); // no-op when unchanged
+    this.targetB.setSize(width, height);
+  }
+
+  // Geometry and lights go in root (which the dive scales); background and fog go on the scene.
+  enter(level) {
+    const scene = new THREE.Scene();
+    const root = new THREE.Group();
+    scene.add(root);
+    level.setup(root, scene);
+    const fog = scene.fog && { near: scene.fog.near, far: scene.fog.far };
+    this.active.set(level, { scene, root, fog });
+  }
+
+  // Sets up levels that became visible and tears down those that no longer are.
+  sync(index, progress) {
+    const needed = [this.levels[index]];
+    if (progress > 0) needed.push(this.levels[index + 1]);
+    for (const [level, { root }] of this.active) {
+      if (!needed.includes(level)) {
+        level.teardown(root);
+        this.active.delete(level);
+      }
+    }
+    for (const level of needed) {
+      if (!this.active.has(level)) this.enter(level);
+    }
+    return needed;
+  }
+
+  renderLevel(level, pose, target) {
+    if (target && !(target.width > 0 && target.height > 0)) return;
+    const { scene, root, fog } = this.active.get(level);
+    root.scale.setScalar(pose.scale);
+    this.camera.position.z = pose.cameraZ;
+    if (fog) { // keep fog depth relative to the level, not to the moving camera
+      scene.fog.near = fog.near + pose.cameraZ - CAMERA_Z;
+      scene.fog.far = fog.far + pose.cameraZ - CAMERA_Z;
+    }
+    this.renderer.setRenderTarget(target);
+    this.renderer.setClearColor(level.clearColor);
+    this.renderer.render(scene, this.camera);
+  }
+
+  frame(index, progress, delta, zoomIntent) {
+    const [lower, upper] = this.sync(index, progress);
+    for (const level of this.active.keys()) level.update(delta);
+
+    if (!upper) {
+      this.stillTime = 0;
+      this.renderLevel(lower, outgoingPose(0), null);
+      return;
+    }
+    // Half size while moving (motion hides it); full size once input has stopped
+    this.stillTime = zoomIntent === 0 ? this.stillTime + delta : 0;
+    const scale = this.stillTime >= SHARPEN_AFTER ? 1 : TRANSITION_RESOLUTION;
+    if (scale !== this.targetScale) {
+      this.targetScale = scale;
+      this.sizeTargets();
+    }
+    this.renderLevel(lower, outgoingPose(progress), this.targetA);
+    this.renderLevel(upper, incomingPose(progress), this.targetB);
+    this.blendMaterial.uniforms.mixFactor.value = incomingWeight(progress);
+    this.renderer.setRenderTarget(null);
+    this.renderer.render(this.blendScene, this.blendCamera);
+  }
+}
+
+// ───────────────────────────── UIOverlay ──────────────────────────
+class UIOverlay {
+  fpsElement = document.getElementById('fps');
+  nameElement = document.getElementById('level-name');
+  frames = 0;
+  elapsed = 0;
+
+  update(levels, index, progress, delta) {
+    this.frames += 1;
+    this.elapsed += delta;
+    if (this.elapsed >= 0.5) {
+      this.fpsElement.textContent = `${Math.round(this.frames / this.elapsed)} FPS`;
+      this.frames = 0;
+      this.elapsed = 0;
+    }
+    const name = levels[progress < 0.5 ? index : index + 1].name;
+    if (this.nameElement.textContent !== name) this.nameElement.textContent = name;
+    // Dimmest at the midpoint, where the name swaps, but still readable if held there
+    this.nameElement.style.opacity = 0.25 + 0.75 * Math.abs(progress - 0.5) * 2;
+  }
+}
+
+// ────────────────────────────── Main loop ─────────────────────────
+const input = new InputRouter(new ScrollAdapter());
+const zoom = new ZoomController(LEVELS.length);
+const sceneManager = new SceneManager(LEVELS);
+const ui = new UIOverlay();
+
+// ──────────────────────────── Input switching ─────────────────────
+// hands-adapter.js is loaded on first use, so scroll mode never depends on it.
+const toggle = document.getElementById('input-toggle');
+const toast = document.getElementById('toast');
+let hands = null;       // { adapter, status, gate } while hand tracking is active
+let recentFps = 60;     // frame rate over the last second; the FPS gate's baseline
+let fpsFrames = 0;
+let fpsTime = 0;
+let toastTimer = null;
+
+function showToast(message) {
+  toast.textContent = message;
+  toast.style.opacity = 1;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.style.opacity = 0; }, 4000);
+}
+
+async function enableHands() {
+  const baseline = recentFps;
+  toggle.disabled = true;
+  toggle.textContent = 'Starting camera…';
+  let adapter = null;
+  try {
+    const module = await import('./hands-adapter.js');
+    adapter = new module.HandsAdapter({
+      onLost: () => disableHands('Camera disconnected. Switching to scroll.'),
+    });
+    await adapter.init();
+    input.use(adapter);
+    hands = { adapter, status: new module.HandsStatus(), gate: new module.FpsGate(adapter, baseline) };
+    toggle.textContent = '🖱 Use Scroll';
+  } catch (error) {
+    adapter?.destroy();
+    toggle.textContent = '🖐 Use Hands';
+    if (error.name === 'NotAllowedError') {
+      showToast('Camera access needed for hand tracking');
+    } else {
+      console.warn('Hand tracking could not start:', error);
+      showToast('Hand tracking could not start');
+    }
+  }
+  toggle.disabled = false;
+}
+
+function disableHands(message) {
+  if (!hands) return;
+  const scroll = new ScrollAdapter();
+  scroll.init();
+  input.use(scroll); // destroys the hands adapter: camera and MediaPipe are released
+  hands.status.destroy();
+  hands = null;
+  toggle.textContent = '🖐 Use Hands';
+  if (message) showToast(message);
+}
+
+toggle.addEventListener('click', () => {
+  toggle.blur();
+  if (hands) disableHands();
+  else enableHands();
+});
+
+function monitorInput(rawDelta) {
+  if (rawDelta < 0.5) {
+    fpsFrames += 1;
+    fpsTime += rawDelta;
+    if (fpsTime >= 1) {
+      recentFps = fpsFrames / fpsTime;
+      fpsFrames = fpsTime = 0;
+    }
+  }
+  if (!hands) return;
+  hands.status.update(hands.adapter.getStatus());
+  if (hands.gate.update(rawDelta) === 'give-up') {
+    disableHands('Hand tracking too slow on this device. Switching to scroll.');
+  }
+}
+
+let previousTime = null;
+function animate(time) {
+  requestAnimationFrame(animate);
+  const rawDelta = previousTime === null ? 0 : (time - previousTime) / 1000;
+  previousTime = time;
+  const delta = Math.min(rawDelta, MAX_DELTA);
+
+  const { zoomIntent } = input.read(delta);
+  zoom.consume(zoomIntent, delta);
+  sceneManager.frame(zoom.currentLevelIndex, zoom.transitionProgress, delta, zoomIntent);
+  ui.update(LEVELS, zoom.currentLevelIndex, zoom.transitionProgress, rawDelta);
+  monitorInput(rawDelta);
+}
+requestAnimationFrame(animate);
+// After the first frame, so the page shows at once
+requestAnimationFrame(() => setTimeout(buildSkinCanvases, 0));
+</script>
+</body>
+</html>

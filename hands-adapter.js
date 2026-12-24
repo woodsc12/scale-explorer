@@ -1,0 +1,268 @@
+// Phase 2: two-hand zoom input. Implements the InputAdapter interface: init(), read(delta), destroy().
+// Camera frames are processed in this browser tab by MediaPipe; this code does not send them anywhere.
+
+const VISION_BASE = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18';
+const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+
+const DETECT_HZ = 30;
+const PALM = 9;                               // middle finger MCP: roughly the centre of the palm
+const WRIST = 0;
+const FINGERTIPS = [4, 8, 12, 16, 20];
+const FINGER_CHAIN = [WRIST, 9, 10, 11, 12];  // hand length, unchanged by curling the fingers
+const FIST_CLOSE = 0.55;                      // mean fingertip reach ÷ hand length
+const FIST_OPEN = 0.65;                       // higher than close, so it cannot flicker
+const FULL_SPREAD = 0.37;                     // distance change (frame widths) worth one level
+const ZOOM_SPEED = 2.5;                       // ZoomController's progress per second at intent 1
+const DISTANCE_ALPHA = 0.25;                  // per 30 Hz detection
+const AVERAGE_FRAMES = 3;
+const STILL_TOLERANCE = 0.005;                // raw distance change that counts as movement
+const STILL_FRAMES = 10;                      // window of detections checked for movement
+const STALE_AFTER = 0.5;                      // seconds without a camera frame → stop zooming
+const HINT_SECONDS = 10;
+
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+const mean = (values) => values.reduce((a, b) => a + b, 0) / values.length;
+
+// Mean fingertip distance from the wrist, relative to the length of the hand.
+function openness(points, aspect) {
+  const between = (a, b) => Math.hypot(
+    points[a].x - points[b].x, (points[a].y - points[b].y) * aspect, (points[a].z ?? 0) - (points[b].z ?? 0));
+  const length = FINGER_CHAIN.slice(1).reduce((sum, joint, i) => sum + between(FINGER_CHAIN[i], joint), 0);
+  return mean(FINGERTIPS.map((tip) => between(tip, WRIST))) / length;
+}
+
+export class HandsAdapter {
+  constructor({ onLost } = {}) {
+    this.onLost = onLost;                     // called if the camera disappears
+    this.landmarker = null;
+    this.stream = null;
+    this.video = null;
+    this.detectHz = DETECT_HZ;
+    this.lastDetect = -Infinity;
+    this.lastResult = -Infinity;
+    this.lastVideoTime = -1;
+    this.handCount = 0;
+    this.fists = [false, false];              // left, right
+    this.reset();
+  }
+
+  // Forget the movement baseline, so that tracking resumes from wherever the hands are now.
+  reset() {
+    this.history = [];
+    this.distance = null;
+    this.recent = [];                         // last raw distances, for the stillness check
+    this.zoomIntent = 0;
+  }
+
+  async init() {
+    // Camera first: if permission is refused, nothing else gets downloaded
+    this.stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 }, facingMode: 'user' },
+      audio: false,
+    });
+    this.stream.getVideoTracks()[0].addEventListener('ended', () => this.onLost?.());
+
+    this.video = document.createElement('video');
+    this.video.muted = true;
+    this.video.playsInline = true;
+    this.video.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none';
+    this.video.srcObject = this.stream;
+    document.body.appendChild(this.video);
+    await this.video.play();
+
+    const { HandLandmarker, FilesetResolver } = await import(`${VISION_BASE}/vision_bundle.mjs`);
+    const fileset = await FilesetResolver.forVisionTasks(`${VISION_BASE}/wasm`);
+    const create = (delegate) => HandLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: MODEL_URL, delegate },
+      runningMode: 'VIDEO',
+      numHands: 2,
+    });
+    try {
+      this.landmarker = await create('GPU');
+    } catch (error) {
+      console.log('Hand tracking: GPU delegate unavailable, using CPU.', error);
+      this.landmarker = await create('CPU');
+    }
+  }
+
+  read() {
+    const now = performance.now();
+    // 2 ms of slack so a 60 Hz loop hits every other frame rather than every third
+    if (this.landmarker && this.video.readyState >= 2 && this.video.videoWidth > 0
+        && this.video.videoHeight > 0 && now - this.lastDetect >= 1000 / this.detectHz - 2
+        && this.video.currentTime !== this.lastVideoTime) {
+      this.lastDetect = now;
+      this.lastVideoTime = this.video.currentTime;
+      const aspect = this.video.videoHeight / this.video.videoWidth;
+      this.processResult(this.landmarker.detectForVideo(this.video, now), now, aspect);
+    }
+    if (now - this.lastResult > STALE_AFTER * 1000) this.reset(); // frozen camera
+    return { zoomIntent: this.zoomIntent, pointDirection: null };
+  }
+
+  // Pure logic from here: a detection result in, zoomIntent out.
+  processResult(result, now, aspect = 0.75) {
+    const dt = this.lastResult === -Infinity ? 0 : Math.min((now - this.lastResult) / 1000, 0.2);
+    this.lastResult = now;
+    const hands = result.landmarks ?? [];
+    this.handCount = Math.min(hands.length, 2);
+
+    if (this.handCount < 2) {
+      this.fists = [false, false];
+      this.reset();
+      return;
+    }
+
+    // Left to right, so that each hand keeps its place from frame to frame
+    const order = [0, 1].sort((a, b) => hands[a][PALM].x - hands[b][PALM].x);
+    order.forEach((index, side) => {
+      // World landmarks are true 3D, so a tilted hand is not mistaken for a fist
+      const world = result.worldLandmarks?.[index];
+      const ratio = world ? openness(world, 1) : openness(hands[index], aspect);
+      this.fists[side] = ratio < (this.fists[side] ? FIST_OPEN : FIST_CLOSE);
+    });
+    if (this.fists[0] || this.fists[1]) {
+      this.reset();                           // clutch: reposition freely
+      return;
+    }
+
+    this.history.push(order.map((index) => ({ x: hands[index][PALM].x, y: hands[index][PALM].y })));
+    if (this.history.length > AVERAGE_FRAMES) this.history.shift();
+    const [left, right] = [0, 1].map((i) => ({
+      x: mean(this.history.map((frame) => frame[i].x)),
+      y: mean(this.history.map((frame) => frame[i].y)),
+    }));
+    const raw = Math.hypot(right.x - left.x, (right.y - left.y) * aspect);
+
+    const previous = this.distance;
+    const alpha = 1 - Math.pow(1 - DISTANCE_ALPHA, dt * DETECT_HZ);
+    this.distance = previous === null ? raw : previous + alpha * (raw - previous);
+
+    // Newer half against older half: averaging keeps landmark jitter from looking like movement
+    this.recent.push(raw);
+    if (this.recent.length > STILL_FRAMES) this.recent.shift();
+    const half = STILL_FRAMES / 2;
+    const handsMoving = this.recent.length === STILL_FRAMES
+      && Math.abs(mean(this.recent.slice(half)) - mean(this.recent.slice(0, half))) > STILL_TOLERANCE;
+
+    // Speed of the change in distance, expressed as the intent that covers the same ground
+    this.zoomIntent = handsMoving && previous !== null && dt > 0
+      ? clamp((this.distance - previous) / FULL_SPREAD / dt / ZOOM_SPEED, -1, 1) : 0;
+  }
+
+  getStatus() {
+    return {
+      hands: this.handCount,
+      fist: this.fists[0] || this.fists[1],
+      level: this.zoomIntent,                 // -1 to +1, for the indicator bar
+    };
+  }
+
+  async setLowResolution() {
+    await this.stream?.getVideoTracks()[0].applyConstraints({ width: { ideal: 320 }, height: { ideal: 240 } });
+  }
+
+  setDetectRate(hz) {
+    this.detectHz = hz;
+  }
+
+  destroy() {
+    this.stream?.getTracks().forEach((track) => track.stop());
+    if (this.video) {
+      this.video.srcObject = null;
+      this.video.remove();
+    }
+    this.landmarker?.close();
+    this.stream = this.video = this.landmarker = null;
+    this.reset();
+  }
+}
+
+// ───────────────────────── Status indicator ───────────────────────
+export class HandsStatus {
+  constructor() {
+    this.element = document.createElement('div');
+    this.element.id = 'hands-status';
+    this.element.innerHTML = '<div class="text"></div><div class="track"><div class="fill"></div></div>';
+    document.body.appendChild(this.element);
+    this.text = this.element.querySelector('.text');
+    this.fill = this.element.querySelector('.fill');
+
+    // Shown once per activation: a new HandsStatus is created each time hands are enabled
+    this.hint = document.createElement('div');
+    this.hint.textContent = 'ℹ️ Close fist to reposition';
+    this.hint.style.cssText = 'position:fixed;top:58px;right:8px;padding:4px 8px;font:12px system-ui,sans-serif;'
+      + 'color:#fff;background:rgba(0,0,0,0.55);pointer-events:none;transition:opacity 1s';
+    document.body.appendChild(this.hint);
+    this.hintTimer = setTimeout(() => { this.hint.style.opacity = 0; }, HINT_SECONDS * 1000);
+  }
+
+  update({ hands, fist, level }) {
+    const [label, color] = hands === 2 ? (fist ? ['✊ Repositioning', '#8cf'] : ['👐 Tracking', '#6f6'])
+      : hands === 1 ? ['✋ Show both hands', '#fd5'] : ['❌ No hands', '#f66'];
+    if (this.text.textContent !== label) this.text.textContent = label;
+    this.text.style.color = color;
+    // Grows from the centre: right = zooming in, left = zooming out
+    this.fill.style.left = `${50 + Math.min(level, 0) * 50}%`;
+    this.fill.style.width = `${Math.abs(level) * 50}%`;
+  }
+
+  destroy() {
+    clearTimeout(this.hintTimer);
+    this.element.remove();
+    this.hint.remove();
+  }
+}
+
+// ───────────────────────────── FPS gate ───────────────────────────
+// Degrades hand tracking in steps when the frame rate stays low. "Low" is relative to what this
+// device managed before hands were enabled, so a 30 Hz display does not trip it.
+export class FpsGate {
+  constructor(adapter, baselineFps) {
+    this.adapter = adapter;
+    this.threshold = Math.min(45, baselineFps * 0.75);
+    this.step = 0;
+    this.restart(2); // warm-up grace period
+  }
+
+  restart(grace = 0) {
+    this.grace = grace;
+    this.frames = 0;
+    this.elapsed = 0;
+    this.slowSeconds = 0;
+  }
+
+  // Returns 'give-up' when hand tracking should be abandoned.
+  update(delta) {
+    if (delta > 0.5) { this.restart(1); return null; } // tab was hidden or stalled
+    if (this.grace > 0) { this.grace -= delta; return null; }
+    this.frames += 1;
+    this.elapsed += delta;
+    if (this.elapsed < 1) return null;
+
+    const fps = this.frames / this.elapsed;
+    this.frames = this.elapsed = 0;
+    if (fps >= this.threshold) {
+      // Recovered: earlier slow spells no longer count toward giving up
+      this.slowSeconds = this.step = 0;
+      return null;
+    }
+    this.slowSeconds += 1;
+    if (this.slowSeconds < 2) return null;
+
+    this.step += 1;
+    const why = `FPS gate (${fps.toFixed(0)} < ${this.threshold.toFixed(0)}), step ${this.step}:`;
+    this.restart(1);
+    if (this.step === 1) {
+      console.log(why, 'webcam to 320x240');
+      this.adapter.setLowResolution().catch((error) => console.log('Could not lower resolution:', error));
+    } else if (this.step === 2) {
+      console.log(why, 'detection to 15 per second');
+      this.adapter.setDetectRate(15);
+    } else {
+      console.log(why, 'switching to scroll');
+      return 'give-up';
+    }
+    return null;
+  }
+}
