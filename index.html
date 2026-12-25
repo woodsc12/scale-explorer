@@ -85,6 +85,7 @@ const OUTGOING_SCALE = 4;         // outer level grows 1x → 4x
 const INCOMING_SCALE = 0.2;       // inner level grows 0.2x → 1x
 const TRANSITION_RESOLUTION = 0.5; // render target size relative to the canvas, while moving
 const SHARPEN_AFTER = 0.3;        // seconds without input before a held blend goes full size
+const MAX_CANVAS_PIXELS = 1.75e6; // most pixels drawn per frame; a larger window is drawn smaller and stretched
 
 const clamp = THREE.MathUtils.clamp;
 
@@ -290,14 +291,24 @@ class SceneManager {
     this.blendCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 
     window.addEventListener('resize', () => this.resize());
+    this.watchPixelRatio();
     this.resize();
   }
 
   resize() {
     const { innerWidth: width, innerHeight: height } = window;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    const capped = Math.sqrt(MAX_CANVAS_PIXELS / (width * height)); // ratio that gives exactly the cap
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2, capped));
     this.renderer.setSize(width, height);
     this.sizeTargets();
+  }
+
+  // Moving to another monitor can change devicePixelRatio without a resize event.
+  watchPixelRatio() {
+    window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener('change', () => {
+      this.resize();
+      this.watchPixelRatio(); // watch again, from the new ratio
+    }, { once: true });
   }
 
   // Targets are only used during transitions; idle levels render directly at full size.
