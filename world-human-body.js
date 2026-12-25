@@ -963,11 +963,315 @@ const wbcSurfaceLevel = {
   blendWeight: (progress) => THREE.MathUtils.smoothstep(progress, ZOOM_MATCH - 0.13, ZOOM_MATCH + 0.05),
 
   // Zooming on into the cell: the camera closes in on the dome's surface and stops short of it.
-  outgoingPose: (progress) => ({ scale: 1, cameraZ: DOME_FRONT + (8 - DOME_FRONT) * Math.pow(0.28, progress) }),
+  outgoingPose: (progress) => ({ scale: 1, cameraZ: DOME_FRONT + (8 - DOME_FRONT) * Math.pow(0.18, progress) }),
 
   teardown(root) {
     disposeLevel(root, this.textures);
     this.textures = this.cell = this.cells = this.cellData = null;
+  },
+};
+
+// ────────────────────────── Cell interior ─────────────────────────
+// A generic white cell, closest to an activated lymphocyte. Shapes are realistic; colour is artistic.
+// The view is about 8 μm tall, so one unit is about 1.07 μm.
+const NUCLEUS_RADIUS = 2.33;      // 5 μm across
+const NUCLEUS_INNER = 2.17;       // NOT TO SCALE: the gap between the two membranes is really about 0.04 μm
+const WINDOW_ANGLE = THREE.MathUtils.degToRad(34); // part of the envelope cut away to show both membranes
+const WINDOW_AXIS = new THREE.Vector3(0.62, 0.55, 0.56).normalize(); // upper right, clear of the middle
+const PORE_COUNT = 110;
+const CELL_RADIUS = 6.06;         // 13 μm across
+const RIBOSOME_COUNT = 550;
+const ENTRY_Z = 6;                // the membrane passed through on the way in
+const ENTRY_HOLE = 5;             // opening radius at which it is past the corners of a wide screen
+
+const UP = new THREE.Vector3(0, 1, 0);
+const solid = (color, extra) => new THREE.MeshStandardMaterial({ color, roughness: 0.6, ...extra });
+
+// A sphere with the window cut out of it.
+function makeOpenSphere(radius, width, height) {
+  return new THREE.SphereGeometry(radius, width, height, 0, Math.PI * 2, WINDOW_ANGLE, Math.PI - WINDOW_ANGLE)
+    .applyQuaternion(new THREE.Quaternion().setFromUnitVectors(UP, WINDOW_AXIS));
+}
+
+// The cut edge of one membrane.
+function makeWindowLip(radius, material) {
+  const lip = new THREE.Mesh(new THREE.TorusGeometry(radius * Math.sin(WINDOW_ANGLE), 0.04, 6, 56), material);
+  lip.position.copy(WINDOW_AXIS).multiplyScalar(radius * Math.cos(WINDOW_ANGLE));
+  lip.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), WINDOW_AXIS);
+  return lip;
+}
+
+// Dense patches of DNA (chromatin), seen through the window.
+function makeChromatin() {
+  const geometry = new THREE.SphereGeometry(2.04, 32, 12, 0, Math.PI * 2, 0, WINDOW_ANGLE + 0.4)
+    .applyQuaternion(new THREE.Quaternion().setFromUnitVectors(UP, WINDOW_AXIS));
+  const { position } = geometry.attributes;
+  const colors = new Float32Array(position.count * 3);
+  const v = new THREE.Vector3();
+  const color = new THREE.Color();
+  for (let i = 0; i < position.count; i++) {
+    v.fromBufferAttribute(position, i);
+    const patch = Math.sin(v.x * 5.1) * Math.sin(v.y * 4.3 + 1) * Math.sin(v.z * 5.7 + 2);
+    color.setHex(0x6a48a4).lerp(new THREE.Color(0x2c1a50), THREE.MathUtils.smoothstep(patch, -0.15, 0.25));
+    color.toArray(colors, i * 3);
+  }
+  geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  return new THREE.Mesh(geometry, solid(0xffffff, { vertexColors: true }));
+}
+
+// Nuclear pores: small rings with a dark centre, drawn a little under twice their real 0.12 μm.
+function makePores() {
+  const rings = new THREE.InstancedMesh(new THREE.TorusGeometry(0.07, 0.028, 4, 8), solid(0xc4acec), PORE_COUNT);
+  const holes = new THREE.InstancedMesh(new THREE.CircleGeometry(0.05, 8), solid(0x2c1a50), PORE_COUNT);
+  const dummy = new THREE.Object3D();
+  const n = new THREE.Vector3();
+  let placed = 0;
+  // Spread evenly over the side facing the camera, leaving out the window
+  for (let i = 0; placed < PORE_COUNT && i < 400; i++) {
+    const z = 1 - ((i + 0.5) / 165) * 1.3;
+    if (z < -0.3) break;
+    const around = Math.sqrt(1 - z * z);
+    n.set(Math.cos(i * 2.4) * around, Math.sin(i * 2.4) * around, z);
+    if (n.angleTo(WINDOW_AXIS) < WINDOW_ANGLE + 0.1) continue;
+    dummy.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
+    dummy.position.copy(n).multiplyScalar(NUCLEUS_RADIUS + 0.01);
+    dummy.updateMatrix();
+    rings.setMatrixAt(placed, dummy.matrix);
+    holes.setMatrixAt(placed, dummy.matrix);
+    placed++;
+  }
+  rings.count = holes.count = placed;
+  return [rings, holes];
+}
+
+// Mitochondria, 0.5 μm thick and 1.5 μm long: bean shaped, some cut open to show the folded inner membrane.
+const bend = (geometry) => {
+  const { position } = geometry.attributes;
+  for (let i = 0; i < position.count; i++) position.setX(i, position.getX(i) + 0.45 * position.getY(i) ** 2 - 0.09);
+  geometry.computeVertexNormals();
+  return geometry;
+};
+
+function makeBeanShell(segments, phiStart, phiLength) {
+  const radius = 0.27, straight = 0.45, profile = [];
+  for (let i = 0; i <= 6; i++) {
+    const a = (i / 6) * Math.PI / 2;
+    profile.push(new THREE.Vector2(radius * Math.sin(a), -straight - radius * Math.cos(a)));
+  }
+  for (let i = 1; i < 8; i++) profile.push(new THREE.Vector2(radius, -straight + (i / 8) * 2 * straight));
+  for (let i = 6; i >= 0; i--) {
+    const a = (i / 6) * Math.PI / 2;
+    profile.push(new THREE.Vector2(radius * Math.sin(a), straight + radius * Math.cos(a)));
+  }
+  return bend(new THREE.LatheGeometry(profile, segments, phiStart, phiLength));
+}
+
+function makeCristae() {
+  const points = [];
+  for (let i = 0; i <= 14; i++) {
+    const side = i === 0 || i === 14 ? 0 : i % 2 ? 0.17 : -0.17;
+    points.push(new THREE.Vector3(side, -0.6 + (i / 14) * 1.2, -0.05));
+  }
+  return bend(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points), 56, 0.04, 5));
+}
+
+// [x, y, z, turn, cut open] - all well outside the nucleus
+const MITOCHONDRIA = [
+  [-4.5, 2.3, 0, 0.9, true], [4.6, -2.1, 0.3, 1.1, true], [-4.6, -1.8, -0.5, -0.7, false],
+  [4.3, 2.5, -1, -0.9, false], [-2.9, -3.1, 0.4, 1.5, false], [2.5, 3.2, -1.5, 1.4, true],
+  [-5, 0.3, -1.2, 0.2, true], [5.1, 0.5, -1, -0.25, false],
+];
+
+function makeMitochondria() {
+  const closed = makeBeanShell(14, 0, Math.PI * 2);
+  const open = makeBeanShell(8, Math.PI / 2, Math.PI); // the back half
+  const cristae = makeCristae();
+  const outer = solid(0xd07838);
+  const inside = solid(0x8a3c20, { side: THREE.DoubleSide });
+  const fold = solid(0xf6b070);
+  return MITOCHONDRIA.map(([x, y, z, turn, cut]) => {
+    const group = new THREE.Group();
+    if (cut) group.add(new THREE.Mesh(open, inside), new THREE.Mesh(cristae, fold));
+    else group.add(new THREE.Mesh(closed, outer));
+    if (cut) { // the cut edge, in the outer colour
+      const edge = [];
+      const p = open.attributes.position;
+      const rows = p.count / 9; // 8 segments make 9 copies of the profile
+      for (let i = 0; i < rows; i++) edge.push(new THREE.Vector3().fromBufferAttribute(p, i));
+      for (let i = rows - 1; i >= 0; i--) edge.push(new THREE.Vector3().fromBufferAttribute(p, 8 * rows + i));
+      const loop = new THREE.CatmullRomCurve3(edge, true);
+      group.add(new THREE.Mesh(new THREE.TubeGeometry(loop, 48, 0.035, 5, true), outer));
+    }
+    group.position.set(x, y, z);
+    group.rotation.z = turn;
+    return group;
+  });
+}
+
+// Rough ER: folded sheets wrapped around the nucleus, tilted so that their faces show.
+// [radius, start angle, span]. Thickness is exaggerated; real sheets are under 0.1 μm thick.
+const ER_SHEETS = [
+  [2.75, 0.5, 1.5], [3.2, 0.2, 1.3], [2.8, 2.5, 1.4], [3.25, 2.2, 1.6],
+  [2.75, 4.1, 1.3], [3.2, 3.9, 1.5], [3.65, 2.7, 1.0], [3.6, 5.5, 1.1],
+];
+const ER_ALONG = 48, ER_ACROSS = 5;
+
+function erPoint([radius, start, span], index, u, v, target) {
+  const angle = start + u * span;
+  const r = radius + 0.13 * Math.sin(angle * 11 + index) + 0.34 * v;
+  return target.set(Math.cos(angle) * r, Math.sin(angle) * r, v * 1.1 - 0.55 + 0.12 * Math.sin(angle * 7 + index * 2));
+}
+
+function makeEndoplasmicReticulum() {
+  const positions = [], colors = [], index = [];
+  const point = new THREE.Vector3();
+  ER_SHEETS.forEach((sheet, s) => {
+    const first = positions.length / 3;
+    for (let i = 0; i <= ER_ALONG; i++) {
+      // Rounded ends
+      const u = i / ER_ALONG, width = Math.min(1, Math.sin(Math.PI * clamp(u, 0.02, 0.98)) * 3);
+      for (let j = 0; j <= ER_ACROSS; j++) {
+        positions.push(...erPoint(sheet, s, u, 0.5 + (j / ER_ACROSS - 0.5) * width, point).toArray());
+        colors.push(1, 1, 1);
+      }
+    }
+    for (let i = 0; i < ER_ALONG; i++) {
+      for (let j = 0; j < ER_ACROSS; j++) {
+        const a = first + i * (ER_ACROSS + 1) + j, b = a + ER_ACROSS + 1;
+        index.push(a, b, b + 1, a, b + 1, a + 1);
+      }
+    }
+  });
+  return new THREE.Mesh(makeIndexedGeometry(positions, colors, index),
+    solid(0xb85878, { side: THREE.DoubleSide, emissive: 0x2a0c18 }));
+}
+
+// Ribosomes on the ER. NOT TO SCALE: drawn about three times their real 0.025 μm.
+function makeRibosomes() {
+  const mesh = new THREE.InstancedMesh(new THREE.OctahedronGeometry(0.035, 0), solid(0xf4cede), RIBOSOME_COUNT);
+  const dummy = new THREE.Object3D();
+  for (let i = 0; i < RIBOSOME_COUNT; i++) {
+    const s = i % ER_SHEETS.length;
+    erPoint(ER_SHEETS[s], s, 0.04 + 0.92 * seeded(i, 40), seeded(i, 41), dummy.position);
+    dummy.position.z += 0.045;
+    dummy.updateMatrix();
+    mesh.setMatrixAt(i, dummy.matrix);
+  }
+  return mesh;
+}
+
+// The membrane passed through on the way in: a sheet in the cell's colour with an opening that widens.
+// Its rim is drawn as two pale layers with a dark line between. NOT TO SCALE: really under 0.01 μm thick.
+const ENTRY_SPOKES = 64;
+const ENTRY_BANDS = [ // [distance out from the rim, towards the camera, brightness]
+  [0, -0.04, 1.15], [0.025, 0.02, 1.15], [0.045, 0, 0.45], [0.065, 0.02, 1.15], [0.11, 0.01, 1],
+  // Evenly spaced across the screen, so that the shading does not smear into streaks
+  ...Array.from({ length: 14 }, (_, i) => [0.3 + i * 0.28, 0, 1]), [14, 0, 1],
+];
+
+function makeEntryMembrane() {
+  const count = ENTRY_SPOKES * ENTRY_BANDS.length;
+  const index = [];
+  for (let i = 0; i < ENTRY_SPOKES; i++) {
+    for (let j = 0; j < ENTRY_BANDS.length - 1; j++) {
+      const a = i * ENTRY_BANDS.length + j, b = ((i + 1) % ENTRY_SPOKES) * ENTRY_BANDS.length + j; // closed ring
+      index.push(a, a + 1, b + 1, a, b + 1, b);
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
+  geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
+  geometry.setIndex(index);
+  const mesh = new THREE.Mesh(geometry, new THREE.MeshPhysicalMaterial({
+    color: 0xeeeedd, vertexColors: true, roughness: 0.7, side: THREE.DoubleSide,
+  }));
+  mesh.position.z = ENTRY_Z;
+  mesh.frustumCulled = false; // it is reshaped as it opens
+  return mesh;
+}
+
+function openEntryMembrane(mesh, hole) {
+  const { position, color } = mesh.geometry.attributes;
+  const rim = Math.min(1, hole / 0.3); // no rim until there is an opening
+  const n = new THREE.Vector3();
+  for (let i = 0; i < ENTRY_SPOKES; i++) {
+    const angle = (i / ENTRY_SPOKES) * Math.PI * 2;
+    const ragged = 1 + 0.09 * Math.sin(angle * 3 + 1) + 0.05 * Math.sin(angle * 7); // not a perfect circle
+    ENTRY_BANDS.forEach(([out, lift, bright], j) => {
+      const radius = hole * ragged + out;
+      const x = Math.cos(angle) * radius, y = Math.sin(angle) * radius;
+      const lumps = 0.06 * Math.sin(x * 4.3 + 1) * Math.sin(y * 3.7) + 0.03 * Math.sin(x * 9 + y * 7);
+      const k = i * ENTRY_BANDS.length + j;
+      position.setXYZ(k, x, y, lumps + lift * rim);
+      const tint = whiteTint(n.set(x * 0.45, y * 0.45, 1).normalize());
+      const shade = 1 + (bright - 1) * rim;
+      color.setXYZ(k, tint[0] * shade, tint[1] * shade, tint[2] * shade);
+    });
+  }
+  position.needsUpdate = color.needsUpdate = true;
+  mesh.geometry.computeVertexNormals();
+}
+
+const cellInteriorLevel = {
+  clearColor: 0x23101f,
+
+  setup(root, scene) {
+    this.textures = [makeGradientTexture(['#2a1426', '#44223a', '#26111f'])];
+    scene.background = this.textures[0];
+
+    const envelope = solid(0x7c5cb8, { side: THREE.DoubleSide });
+    const lip = solid(0xe4d4ff);
+    this.entry = makeEntryMembrane();
+    this.entry.visible = false;
+    this.mitochondria = makeMitochondria();
+
+    const key = new THREE.DirectionalLight(0xffe2c4, 2.4);
+    key.position.set(4, 5, 6);
+    const fill = new THREE.DirectionalLight(0x9db8ff, 0.8);
+    fill.position.set(-6, -2, 3);
+    root.add(
+      new THREE.AmbientLight(0xff6a6a, 0.8), key, fill,
+      new THREE.Mesh(makeOpenSphere(NUCLEUS_RADIUS, 56, 32), envelope),
+      new THREE.Mesh(makeOpenSphere(NUCLEUS_INNER, 40, 24), solid(0x5c409a, { side: THREE.DoubleSide })),
+      makeWindowLip(NUCLEUS_RADIUS, lip), makeWindowLip(NUCLEUS_INNER, lip),
+      makeChromatin(), ...makePores(),
+      makeEndoplasmicReticulum(), makeRibosomes(), ...this.mitochondria,
+      // The edge of the cell, just in view at the sides
+      new THREE.Mesh(new THREE.TorusGeometry(CELL_RADIUS, 0.07, 5, 96), solid(0xd9b8b4)),
+      this.entry,
+    );
+
+    this.focusObject = new THREE.Object3D(); // the middle of the nucleus
+    this.time = 0;
+  },
+
+  update(delta) {
+    this.time += delta;
+    this.mitochondria.forEach((group, i) => {
+      group.rotation.z = MITOCHONDRIA[i][3] + 0.06 * Math.sin(this.time * 0.5 + i * 2);
+    });
+  },
+
+  // Coming in: the camera approaches the membrane, which opens once it has taken over the screen.
+  incomingPose(progress) {
+    this.entry.visible = progress < 1;
+    const opening = clamp((progress - 0.6) / 0.35, 0, 1);
+    openEntryMembrane(this.entry, ENTRY_HOLE * opening ** 1.6);
+    return { scale: 1, cameraZ: 8 + 4 * (1 - progress) ** 2 };
+  },
+
+  // Fades in while the dome of the previous level fills the screen, so no outline is doubled.
+  blendWeight: (progress) => THREE.MathUtils.smoothstep(progress, 0.4, 0.58),
+
+  // Going on: the camera closes in on the nucleus and stops short of it.
+  outgoingPose(progress) {
+    this.entry.visible = false;
+    return { scale: 1, cameraZ: NUCLEUS_RADIUS + (8 - NUCLEUS_RADIUS) * Math.pow(0.2, progress) };
+  },
+
+  teardown(root) {
+    disposeLevel(root, this.textures);
+    this.textures = this.entry = this.mitochondria = null;
   },
 };
 
@@ -1266,14 +1570,7 @@ export const LEVELS = [
   defineLevel(wbcSurfaceLevel, {
     id: 'wbc-surface', name: 'White Blood Cell Surface', scaleLabel: '~10 μm', child: 'cell-interior',
   }),
-  defineLevel(placeholder({
-    background: 0x101a2c,
-    color: 0x88aacc,
-    shapes: [
-      { color: 0x6a55c0, geometry: () => new THREE.SphereGeometry(1.2, 32, 24) },
-      { color: 0xa84a32, geometry: () => new THREE.CapsuleGeometry(0.55, 1.2, 8, 16) },
-    ],
-  }), {
+  defineLevel(cellInteriorLevel, {
     id: 'cell-interior', name: 'Cell Interior', scaleLabel: '~8 μm', child: 'nucleus',
   }),
   defineLevel(placeholder({ background: 0x140c2a, color: 0x8a6ae0 }), {
