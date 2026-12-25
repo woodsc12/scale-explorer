@@ -367,6 +367,205 @@ const bloodLevel = {
   },
 };
 
+// Vertical colour gradient, top to bottom, for scene backgrounds.
+function makeGradientTexture(colors) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 4;
+  canvas.height = 256;
+  const context = canvas.getContext('2d');
+  const gradient = context.createLinearGradient(0, 0, 0, 256);
+  colors.forEach((color, i) => gradient.addColorStop(i / (colors.length - 1), color));
+  context.fillStyle = gradient;
+  context.fillRect(0, 0, 4, 256);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
+// ───────────────────────────── Epidermis ──────────────────────────
+// Side view of the layers: flat dead cells on top, plump living basal cells at the bottom.
+// rx/ry are cell half-width and half-height; only living cells have a nucleus.
+const EPIDERMIS_ROWS = [
+  { y: 2.35, rx: 0.85, ry: 0.13, tilt: 0.1, color: 0xf1e0c8, nucleus: false },
+  { y: 1.75, rx: 0.70, ry: 0.27, tilt: 0.07, color: 0xecc6ac, nucleus: true },
+  { y: 0.90, rx: 0.56, ry: 0.42, tilt: 0.05, color: 0xe4a594, nucleus: true },
+  { y: -0.15, rx: 0.50, ry: 0.52, tilt: 0.04, color: 0xdc8580, nucleus: true },
+  { y: -1.45, rx: 0.38, ry: 0.70, tilt: 0.03, color: 0xd25a68, nucleus: true },
+];
+const HALF_WIDTH = 10; // wide enough for an ultrawide window
+const FLAKE_COUNT = 40;
+
+const epidermisLevel = {
+  clearColor: 0x2a120d,
+
+  setup(root, scene) {
+    this.textures = [makeGradientTexture(['#1c0d0b', '#3a150f', '#a8481f'])];
+    scene.background = this.textures[0];
+
+    const cells = [];
+    EPIDERMIS_ROWS.forEach((row, index) => {
+      const spacing = row.rx * 1.92;
+      for (let x = -HALF_WIDTH + (index % 2) * row.rx; x <= HALF_WIDTH; x += spacing) {
+        cells.push({ row, x: x + randSpread(0.06), y: row.y + randSpread(0.08), size: rand(0.92, 1.08) });
+      }
+    });
+    const living = cells.filter((cell) => cell.row.nucleus);
+
+    const body = new THREE.InstancedMesh(
+      new THREE.SphereGeometry(1, 16, 10),
+      new THREE.MeshStandardMaterial({ roughness: 0.65 }),
+      cells.length
+    );
+    const nuclei = new THREE.InstancedMesh(
+      new THREE.SphereGeometry(1, 8, 6),
+      new THREE.MeshStandardMaterial({ color: 0x7a3a62, roughness: 0.6 }),
+      living.length
+    );
+    const dummy = new THREE.Object3D();
+    const color = new THREE.Color();
+    cells.forEach(({ row, x, y, size }, i) => {
+      dummy.position.set(x, y, 0);
+      dummy.rotation.set(0, 0, randSpread(row.tilt * 2));
+      dummy.scale.set(row.rx * size, row.ry * size, 0.45);
+      dummy.updateMatrix();
+      body.setMatrixAt(i, dummy.matrix);
+      body.setColorAt(i, color.setHex(row.color).offsetHSL(0, 0, randSpread(0.05)));
+    });
+    living.forEach(({ row, x, y }, i) => {
+      const radius = Math.min(row.rx, row.ry) * 0.42;
+      dummy.position.set(x, y, 0.42);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(radius * 1.15, radius, radius * 0.5);
+      dummy.updateMatrix();
+      nuclei.setMatrixAt(i, dummy.matrix);
+    });
+
+    // Loose flakes drifting down past the cells
+    this.flakes = new THREE.InstancedMesh(
+      new THREE.IcosahedronGeometry(0.045, 0),
+      new THREE.MeshBasicMaterial({ color: 0xfff0dc, transparent: true, opacity: 0.6, depthWrite: false }),
+      FLAKE_COUNT
+    );
+    this.flakeData = Array.from({ length: FLAKE_COUNT }, () => ({
+      x: rand(-7, 7), y: rand(-2.4, 3.2), speed: rand(0.12, 0.3), phase: rand(0, Math.PI * 2),
+    }));
+
+    const key = new THREE.DirectionalLight(0xfff0e6, 1.3);
+    key.position.set(2, 3, 5);
+    const back = new THREE.DirectionalLight(0xff8a3c, 2.4); // warm light from below and behind
+    back.position.set(0, -5, -1);
+    root.add(new THREE.AmbientLight(0xffe0d6, 0.75), key, back, body, nuclei, this.flakes);
+
+    this.dummy = dummy;
+    this.time = 0;
+    this.update(0);
+  },
+
+  update(delta) {
+    this.time += delta;
+    this.dummy.scale.setScalar(1);
+    this.flakeData.forEach((flake, i) => {
+      flake.y -= flake.speed * delta;
+      if (flake.y < -2.4) flake.y = 3.2;
+      this.dummy.position.set(flake.x + Math.sin(this.time * 0.8 + flake.phase) * 0.12, flake.y, 0.7);
+      this.dummy.rotation.set(this.time * flake.speed * 3, flake.phase, 0);
+      this.dummy.updateMatrix();
+      this.flakes.setMatrixAt(i, this.dummy.matrix);
+    });
+    this.flakes.instanceMatrix.needsUpdate = true;
+  },
+
+  teardown(root) {
+    disposeLevel(root, this.textures);
+    this.textures = this.flakes = this.flakeData = null;
+  },
+};
+
+// ─────────────────────────────── Dermis ───────────────────────────
+// A loose weave of collagen, with a capillary and a nerve fibre running down through it.
+const COLLAGEN_COUNT = 30;
+
+// A wavy path along y that passes through the origin, so a tube on it stays centred on its mesh.
+function wavyCurve(swayX, rateX, swayZ, rateZ) {
+  const points = [];
+  for (let y = -6; y <= 6; y += 0.5) {
+    points.push(new THREE.Vector3(Math.sin(y * rateX) * swayX, y, Math.sin(y * rateZ) * swayZ));
+  }
+  return new THREE.CatmullRomCurve3(points);
+}
+
+function makeStrand(childId, x, curve, radius, outlineRadius, material) {
+  const mesh = new THREE.Mesh(new THREE.TubeGeometry(curve, 100, radius, 12), material);
+  mesh.position.x = x;
+  return { childId, mesh, outlineGeometry: new THREE.TubeGeometry(curve, 36, outlineRadius, 6), labelY: 2.5 }; // coarse, so it reads as an outline
+}
+
+const dermisLevel = {
+  clearColor: 0x2a1418,
+
+  setup(root, scene) {
+    this.textures = [makeGradientTexture(['#24101a', '#3c1c22', '#2a1012'])];
+    scene.background = this.textures[0];
+    scene.fog = new THREE.Fog(0x2a1418, 8, 15);
+
+    const fibre = [];
+    for (let x = -12; x <= 12; x += 1) {
+      fibre.push(new THREE.Vector3(x, Math.sin(x * 0.9) * 0.35, Math.cos(x * 0.7) * 0.2));
+    }
+    this.collagen = new THREE.InstancedMesh(
+      new THREE.TubeGeometry(new THREE.CatmullRomCurve3(fibre), 96, 0.11, 6),
+      new THREE.MeshStandardMaterial({ color: 0xeaddc0, roughness: 0.75 }),
+      COLLAGEN_COUNT
+    );
+    // Two crossing families, spread evenly up the view and kept behind the capillary and nerve
+    this.fibreData = Array.from({ length: COLLAGEN_COUNT }, (_, i) => ({
+      x: randSpread(3),
+      y: -4.5 + (i / (COLLAGEN_COUNT - 1)) * 9 + randSpread(0.6),
+      z: rand(-3.8, -0.9),
+      angle: (i % 2 ? 0.45 : -0.38) + randSpread(0.25),
+      roll: rand(0, Math.PI * 2),
+      thickness: rand(0.7, 1.3),
+      phase: rand(0, Math.PI * 2),
+    }));
+
+    const capillary = makeStrand('vessel', -2.2, wavyCurve(0.4, 1.1, 0.3, 1.7), 0.34, 0.44,
+      new THREE.MeshStandardMaterial({ color: 0xc01c24, roughness: 0.35 }));
+    const nerve = makeStrand('nerve', 2.2, wavyCurve(0.25, 1.6, 0.2, 2.3), 0.12, 0.24,
+      new THREE.MeshStandardMaterial({
+        color: 0xc8dc40, roughness: 0.5, emissive: 0x8a9c18, emissiveIntensity: 0.35,
+      }));
+    this.branchObjects = [capillary, nerve];
+
+    const key = new THREE.DirectionalLight(0xfff0e0, 1.8);
+    key.position.set(-3, 4, 5);
+    const rim = new THREE.DirectionalLight(0xff8a70, 0.8);
+    rim.position.set(5, -2, 1);
+    root.add(new THREE.AmbientLight(0xffd8d0, 0.7), key, rim, this.collagen, capillary.mesh, nerve.mesh);
+
+    this.dummy = new THREE.Object3D();
+    this.time = 0;
+    this.update(0);
+  },
+
+  update(delta) {
+    this.time += delta;
+    this.fibreData.forEach((f, i) => {
+      const sway = Math.sin(this.time * 0.5 + f.phase);
+      this.dummy.position.set(f.x, f.y + sway * 0.05, f.z);
+      this.dummy.rotation.set(f.roll, 0, f.angle + sway * 0.015, 'ZYX'); // roll about the fibre first
+      this.dummy.scale.set(1, f.thickness, f.thickness);
+      this.dummy.updateMatrix();
+      this.collagen.setMatrixAt(i, this.dummy.matrix);
+    });
+    this.collagen.instanceMatrix.needsUpdate = true;
+  },
+
+  teardown(root) {
+    disposeLevel(root, this.textures);
+    this.textures = this.collagen = this.fibreData = this.branchObjects = null;
+  },
+};
+
 // ──────────────────────────── Placeholders ────────────────────────
 // Stand-ins until each real scene is built: a ring of small shapes in the level's colour, and either
 // one central shape or, at a branch point, one shape per path.
@@ -450,17 +649,10 @@ export const LEVELS = [
   defineLevel(skinLevel, {
     id: 'skin', name: 'Skin Surface', scaleLabel: '~5 mm', children: ['epidermis'],
   }),
-  defineLevel(placeholder({ background: 0x3a1f1c, color: 0xe8b4a0 }), {
+  defineLevel(epidermisLevel, {
     id: 'epidermis', name: 'Epidermis', scaleLabel: '~0.5 mm', children: ['dermis'],
   }),
-  defineLevel(placeholder({
-    background: 0x2e1a20,
-    color: 0xeee2cc,
-    branches: [
-      { childId: 'vessel', color: 0xcc2222, geometry: () => new THREE.CylinderGeometry(0.45, 0.45, 3, 20) },
-      { childId: 'nerve', color: 0xc8d848, geometry: () => new THREE.CylinderGeometry(0.22, 0.22, 3, 12) },
-    ],
-  }), {
+  defineLevel(dermisLevel, {
     id: 'dermis', name: 'Dermis', scaleLabel: '~100 μm', children: ['vessel', 'nerve'], defaultChild: 'vessel',
   }),
   defineLevel(bloodLevel, {

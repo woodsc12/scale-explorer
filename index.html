@@ -89,6 +89,7 @@ const EMA_ALPHA = 0.15;           // per 60fps frame
 const DEAD_ZONE = 0.05;           // applies to accumulated progress
 const QUIET_BEFORE_DECAY = 0.5;   // seconds
 const DECAY_DURATION = 0.3;       // seconds
+const GATE_QUIET = 0.35;          // seconds without input that count as letting go at a branch point
 const CAMERA_Z = 8;
 const OUTGOING_TRAVEL = 7;        // camera push into the level being left
 const INCOMING_TRAVEL = 6;        // camera approach toward the level being entered
@@ -103,6 +104,7 @@ const clamp = THREE.MathUtils.clamp;
 // Wheel events → zoomIntent. read() takes delta so smoothing is frame-rate independent.
 class ScrollAdapter {
   pending = 0; // requested progress not yet handed to the controller
+  moved = false; // a wheel event arrived since the last read
 
   init() {
     window.addEventListener('wheel', this.onWheel, { passive: false });
@@ -114,6 +116,7 @@ class ScrollAdapter {
     const unit = event.deltaMode === 1 ? NOTCH_PIXELS / 3 : event.deltaMode === 2 ? NOTCH_PIXELS : 1;
     const pixels = clamp(event.deltaY * unit, -NOTCH_PIXELS, NOTCH_PIXELS);
     if (pixels === 0) return;
+    this.moved = true;
     if (Math.sign(pixels) !== Math.sign(this.pending)) this.pending = 0; // reversal is immediate
     this.pending = clamp(this.pending + pixels / (NOTCH_PIXELS * NOTCHES_PER_LEVEL), -1, 1);
   };
@@ -128,7 +131,9 @@ class ScrollAdapter {
       this.pending -= zoomIntent * ZOOM_SPEED * delta;
       if (Math.abs(this.pending) < 1e-9) this.pending = 0;
     }
-    return { zoomIntent, pointDirection: null };
+    const active = this.moved;
+    this.moved = false;
+    return { zoomIntent, pointDirection: null, active };
   }
 
   destroy() {
@@ -162,6 +167,9 @@ class ZoomController {
   quietTime = 0;
   decay = null;
   hitLimit = false; // the user tried to zoom past a dead end
+  gated = false; // holding at a branch point until the input has been released
+  gateQuiet = 0;
+  returning = false; // the current blend began by zooming out of a child
 
   constructor(levels) {
     this.levels = new Map(levels.map((level) => [level.id, level]));
@@ -191,8 +199,14 @@ class ZoomController {
     this.select(children[(index + direction + children.length) % children.length]);
   }
 
-  consume(zoomIntent, delta) {
+  // active: the user is still scrolling or moving their hands.
+  consume(zoomIntent, delta, active) {
     const dt = Math.min(delta, MAX_DELTA);
+    if (this.gated) { // input is discarded until it has stopped once
+      this.gateQuiet = active ? 0 : this.gateQuiet + dt;
+      this.gated = this.gateQuiet < GATE_QUIET;
+      return;
+    }
     if (zoomIntent === 0) {
       this.settle(dt);
       return;
@@ -215,6 +229,7 @@ class ZoomController {
         this.targetId = this.selectedChildId = this.currentId; // keep the way back highlighted
         this.currentId = parent;
         this.transitionProgress = 1;
+        this.returning = true;
       }
     }
     this.state = step > 0 ? 'ZOOMING_IN' : 'ZOOMING_OUT';
@@ -244,7 +259,14 @@ class ZoomController {
   }
 
   finish(end) {
+    // Arriving means landing on a different level than the one last at rest
+    const arrived = end === 1 ? !this.returning : this.returning;
     if (end === 1) this.arrive(this.targetId);
+    if (arrived && this.levels.get(this.currentId).children.length > 1) {
+      this.gated = true;
+      this.gateQuiet = 0;
+    }
+    this.returning = false;
     this.targetId = null;
     this.transitionProgress = 0;
     this.state = 'IDLE';
@@ -448,11 +470,12 @@ class BranchUI {
   attach(entry, levels) {
     for (const { label } of this.items) label.remove();
     this.entry = entry;
-    this.items = entry.branchObjects.length < 2 ? [] : entry.branchObjects.map(({ childId, mesh }) => {
-      const outline = new THREE.Mesh(mesh.geometry, new THREE.MeshBasicMaterial({
+    this.items = entry.branchObjects.length < 2 ? [] : entry.branchObjects.map((branch) => {
+      const { childId, mesh, outlineGeometry, labelY } = branch;
+      const outline = new THREE.Mesh(outlineGeometry ?? mesh.geometry, new THREE.MeshBasicMaterial({
         color: 0xffffff, wireframe: true, transparent: true, depthWrite: false,
       }));
-      outline.scale.setScalar(1.08);
+      if (!outlineGeometry) outline.scale.setScalar(1.08);
       mesh.add(outline);
       mesh.geometry.computeBoundingBox();
       const label = document.createElement('div');
@@ -461,7 +484,7 @@ class BranchUI {
       document.body.appendChild(label);
       const { emissive, emissiveIntensity } = mesh.material;
       const base = emissive && { color: emissive.clone(), intensity: emissiveIntensity };
-      return { childId, mesh, outline, label, base };
+      return { childId, mesh, outline, label, base, labelY };
     });
   }
 
@@ -478,7 +501,7 @@ class BranchUI {
     }
     this.canvas.style.cursor = this.hovered ? 'pointer' : '';
 
-    for (const { childId, mesh, outline, label, base } of this.items) {
+    for (const { childId, mesh, outline, label, base, labelY } of this.items) {
       const selected = childId === this.zoom.selectedChildId;
       const hovered = childId === this.hovered;
       outline.visible = visible;
@@ -492,7 +515,7 @@ class BranchUI {
       label.classList.toggle('selected', selected);
       // Above the object, projected to screen pixels
       mesh.getWorldPosition(this.point);
-      this.point.y += mesh.geometry.boundingBox.max.y * entry.root.scale.y + 0.25;
+      this.point.y += (labelY ?? mesh.geometry.boundingBox.max.y + 0.25) * entry.root.scale.y;
       this.point.project(entry.camera);
       label.style.left = `${(this.point.x + 1) * 0.5 * window.innerWidth}px`;
       label.style.top = `${(1 - this.point.y) * 0.5 * window.innerHeight}px`;
@@ -620,8 +643,8 @@ function animate(time) {
   previousTime = time;
   const delta = Math.min(rawDelta, MAX_DELTA);
 
-  const { zoomIntent } = input.read(delta);
-  zoom.consume(zoomIntent, delta);
+  const { zoomIntent, active = zoomIntent !== 0 } = input.read(delta);
+  zoom.consume(zoomIntent, delta, active);
   sceneManager.frame(zoom.currentId, zoom.targetId, zoom.transitionProgress, delta, zoomIntent);
   branches.update(sceneManager.active.get(zoom.currentId), zoom.levels);
   ui.update(zoom, rawDelta);
