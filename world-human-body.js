@@ -129,6 +129,7 @@ export async function buildSkinCanvases() {
   await buildCanvas('skin-color', SKIN_SIZE, skinColorShade);
   await buildCanvas('skin-bump', SKIN_SIZE, skinBumpShade);
   await buildCanvas('skin-glow', 256, skinGlowShade);
+  await buildCanvas('vessel-wall', WALL_PIXELS, wallShade);
   skinReady = true;
 }
 
@@ -148,9 +149,8 @@ function makeBackgroundTexture() {
 
 // ──────────────────────────── Geometry ────────────────────────────
 // Evans–Fung red blood cell profile (radius 1): half-thickness as a function of distance from the axis.
-function makeRedCellGeometry(radius) {
+function makeRedCellGeometry(radius, steps = 16, segments = 24) {
   const C0 = 0.207, C1 = 2.003, C2 = -1.123;
-  const steps = 16;
   const top = [];
   for (let i = 0; i <= steps; i++) {
     const r = Math.sin((i / steps) * Math.PI / 2); // denser samples at the steep rim
@@ -159,22 +159,35 @@ function makeRedCellGeometry(radius) {
   }
   const bottom = top.slice(0, -1).map((p) => new THREE.Vector2(p.x, -p.y));
   const profile = [...bottom, ...top.reverse()]; // bottom centre → rim → top centre
-  return new THREE.LatheGeometry(profile, 24).scale(radius, radius, radius);
+  return new THREE.LatheGeometry(profile, segments).scale(radius, radius, radius);
 }
 
 function makeWhiteCellGeometry(radius) {
   // Seam turned away from the camera
   const geometry = new THREE.SphereGeometry(radius, 64, 48).rotateY(-Math.PI / 2);
   const position = geometry.attributes.position;
+  const colors = new Float32Array(position.count * 3);
+  // Blotch centres, spread evenly over the sphere
+  const spots = Array.from({ length: 22 }, (_, i) => {
+    const y = 1 - (2 * i + 1) / 22, angle = i * 2.4;
+    return new THREE.Vector3(Math.cos(angle) * Math.sqrt(1 - y * y), y, Math.sin(angle) * Math.sqrt(1 - y * y));
+  });
   const v = new THREE.Vector3();
   for (let i = 0; i < position.count; i++) {
     v.fromBufferAttribute(position, i);
     const bumps = Math.sin(v.x * 9) * Math.sin(v.y * 8 + 1) * Math.sin(v.z * 10 + 2)
                 + 0.5 * Math.sin(v.x * 17 + 3) * Math.sin(v.y * 19) * Math.sin(v.z * 15 + 1);
+    // Faint round blotches, so that its turning can be seen
+    let k = 0;
+    for (const spot of spots) {
+      k = Math.max(k, THREE.MathUtils.smoothstep(v.dot(spot) / v.length(), 0.93, 0.98));
+    }
+    colors.set([1 - 0.3 * k, 1 - 0.45 * k, 1 - 0.25 * k], i * 3);
     v.multiplyScalar(1 + 0.04 * bumps);
     position.setXYZ(i, v.x, v.y, v.z);
   }
   geometry.computeVertexNormals();
+  geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   return geometry;
 }
 
@@ -424,13 +437,158 @@ const skinLevel = {
   },
 };
 
-const BOUNDS = { x: [-7, 7], y: [-4, 4], z: [-6, 2] };
-const CELL_COUNT = 18;
+// ──────────────────────────── Blood vessel ────────────────────────
+// One unit is about 5.7 μm, so a red cell (8 μm) has radius 0.7.
+const RED_RADIUS = 0.7;           // 8 μm across
+const WHITE_RADIUS = 1.15;        // 13 μm
+const PLATELET_RADIUS = 0.22;     // 2.5 μm
+const PLATELET_REACH = 0.32;      // its widest point, ragged edge included
+const VESSEL_RADIUS = 3.8;        // about 43 μm across
+const VESSEL_AXIS_Y = 1.6;        // the tube runs left to right through (y = this, z = 0)
+const VESSEL_LENGTH = 80;         // long enough that its ends stay out of sight
+const WHITE_Y = VESSEL_AXIS_Y - VESSEL_RADIUS + WHITE_RADIUS; // resting on the bottom wall
+const RED_COUNT = 30;
+const PLATELET_COUNT = 7;
+const LOOP_HALF = 16;             // cells travel from -16 to 16, then start again
+const LOOP_FADE = 2;              // they shrink away over this distance at each end, so none can pop
+const WALL_SLIDE = 0.45;          // units per second the wall slides left, as if following the white cell
+
+// Everything flows left to right: fastest on the axis, slowest beside the wall.
+const flowSpeed = (y, z) => 0.5 + 1.4 * (1 - Math.min(1, ((y - VESSEL_AXIS_Y) ** 2 + z * z) / VESSEL_RADIUS ** 2));
+
+// Lanes are fixed (y, z) lines along the tube. They are far enough apart that cells in different lanes can
+// never touch, and clear of the white cell. Cells sharing a lane share its speed, so they never meet.
+function makeLanes() {
+  const red = [];
+  for (let row = 0; row < 4; row++) {
+    const z = 0.9 - row * 1.32; // nothing far in front, where it would hide the white cell
+    for (let column = -3; column <= 3; column++) {
+      const y = VESSEL_AXIS_Y + (column + (row % 2) / 2) * 1.52;
+      if (Math.hypot(y - VESSEL_AXIS_Y, z) > VESSEL_RADIUS - RED_RADIUS - 0.08) continue;
+      if (Math.hypot(y - WHITE_Y, z) < WHITE_RADIUS + RED_RADIUS + 0.15) continue;
+      red.push({ y, z, speed: flowSpeed(y, z) });
+    }
+  }
+  const platelet = [];
+  const radius = VESSEL_RADIUS - PLATELET_REACH - 0.05; // platelets travel beside the wall
+  for (let degrees = -90; degrees <= 90 && platelet.length < PLATELET_COUNT; degrees += 3) {
+    const y = VESSEL_AXIS_Y + radius * Math.sin(THREE.MathUtils.degToRad(degrees));
+    const z = -radius * Math.cos(THREE.MathUtils.degToRad(degrees));
+    const near = (lane, gap) => Math.hypot(lane.y - y, lane.z - z) < gap;
+    if (near({ y: WHITE_Y, z: 0 }, WHITE_RADIUS + PLATELET_REACH + 0.1)) continue;
+    if (red.some((lane) => near(lane, RED_RADIUS * 1.05 + PLATELET_REACH))) continue;
+    if (platelet.some((lane) => near(lane, 1))) continue;
+    platelet.push({ y, z, speed: flowSpeed(y, z) });
+  }
+  return { red, platelet };
+}
+
+// Shares `count` cells among the lanes, spread along each lane.
+function fillLanes(lanes, count) {
+  const cells = [];
+  lanes.forEach((lane, index) => {
+    const inLane = Math.floor(count / lanes.length) + (index < count % lanes.length ? 1 : 0);
+    const spacing = (2 * LOOP_HALF) / inLane;
+    const start = rand(0, spacing);
+    for (let i = 0; i < inLane; i++) {
+      cells.push({ lane, x: -LOOP_HALF + start + i * spacing }); // evenly spaced, and they stay that way
+    }
+  });
+  return cells.sort((a, b) => a.lane.z - b.lane.z); // far to near, so translucent cells blend correctly
+}
+
+// Endothelium: long flat cells lined up with the flow, each with an oval nucleus. Texture x runs around
+// the tube and y along it; y tiles.
+const WALL_PIXELS = 384;
+const WALL_TILE = 12;             // units of tube length per texture repeat
+const WALL_CELLS = { around: 9, along: 3 };
+function wallShade(u, v) {
+  const { around, along } = WALL_CELLS;
+  const x = u * around + (valueNoise(u, v, 12, 11) - 0.5) * 0.5;
+  const y = v * along + (valueNoise(u, v, 12, 12) - 0.5) * 0.3;
+  let nearest = 9, second = 9, nucleus = 9;
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const column = Math.floor(x) + dx, row = Math.floor(y - (column & 1) / 2) + dy;
+      const wrapped = ((row % along) + along) % along; // the same cell at both edges of the tile
+      const cx = column + 0.5 + (hash(column, wrapped, along * 7, 13) - 0.5) * 0.4;
+      const cy = row + (column & 1) / 2 + 0.5 + (hash(column, wrapped, along * 7, 14) - 0.5) * 0.4;
+      const distance = Math.hypot(x - cx, (y - cy) * 1.6);
+      if (distance < nearest) {
+        second = nearest;
+        nearest = distance;
+        nucleus = Math.hypot((x - cx) / 0.22, (y - cy) / 0.14);
+      } else if (distance < second) second = distance;
+    }
+  }
+  const border = 1 - THREE.MathUtils.smoothstep(second - nearest, 0.02, 0.14);
+  const core = 1 - THREE.MathUtils.smoothstep(nucleus, 0.75, 1.15);
+  const grain = (valueNoise(u, v, 48, 15) - 0.5) * 18;
+  return [128, 36, 44].map((base, i) => clamp(
+    THREE.MathUtils.lerp(THREE.MathUtils.lerp(base, [196, 100, 96][i], border), [84, 20, 52][i], core) + grain, 0, 255));
+}
+
+// The inside of a tube lying left to right, open towards the camera.
+function makeVesselWall(textures) {
+  if (!canvasCache.has('vessel-wall')) { // reached before the background painting finished
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = WALL_PIXELS;
+    const context = canvas.getContext('2d');
+    const image = context.createImageData(WALL_PIXELS, WALL_PIXELS);
+    for (let y = 0; y < WALL_PIXELS; y++) {
+      for (let x = 0; x < WALL_PIXELS; x++) {
+        image.data.set([...wallShade(x / WALL_PIXELS, y / WALL_PIXELS), 255], (y * WALL_PIXELS + x) * 4);
+      }
+    }
+    context.putImageData(image, 0, 0);
+    canvasCache.set('vessel-wall', canvas);
+  }
+  const map = makeTexture('vessel-wall', 1, VESSEL_LENGTH / WALL_TILE);
+  map.colorSpace = THREE.SRGBColorSpace;
+  textures.push(map);
+  // 200° of a cylinder, centred on the far side
+  const geometry = new THREE.CylinderGeometry(VESSEL_RADIUS, VESSEL_RADIUS, VESSEL_LENGTH, 64, 1, true,
+    THREE.MathUtils.degToRad(80), THREE.MathUtils.degToRad(200))
+    .rotateZ(Math.PI / 2)
+    .translate(0, VESSEL_AXIS_Y, 0);
+  const material = new THREE.MeshStandardMaterial({
+    map, bumpMap: map, bumpScale: 0.04, roughness: 0.75, side: THREE.BackSide,
+  });
+  return new THREE.Mesh(geometry, material);
+}
+
+// The thickness of the wall where it is cut open, along the bottom. It starts below the lip, so it
+// never covers the white cell.
+function makeVesselRim() {
+  const lip = THREE.MathUtils.degToRad(280); // the wall's lower end
+  const geometry = new THREE.PlaneGeometry(VESSEL_LENGTH, 0.45); // vertices: top pair, then bottom pair
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(
+    [1, 1, 1, 1, 1, 1, 0.04, 0.02, 0.02, 0.04, 0.02, 0.02], 3));
+  const rim = new THREE.Mesh(geometry,
+    new THREE.MeshStandardMaterial({ color: 0xa04a4e, vertexColors: true, roughness: 0.8 }));
+  rim.position.set(0, VESSEL_AXIS_Y + VESSEL_RADIUS * Math.sin(lip) - 0.225, VESSEL_RADIUS * Math.cos(lip));
+  return rim;
+}
+
+// A small flat disc with a ragged outline.
+function makePlateletGeometry() {
+  const geometry = new THREE.IcosahedronGeometry(PLATELET_RADIUS, 1);
+  const { position } = geometry.attributes;
+  const v = new THREE.Vector3();
+  for (let i = 0; i < position.count; i++) {
+    v.fromBufferAttribute(position, i);
+    const angle = Math.atan2(v.z, v.x);
+    const ragged = 1 + 0.14 * Math.sin(angle * 3 + 1) + 0.08 * Math.sin(angle * 5);
+    position.setXYZ(i, v.x * ragged, v.y * 0.38, v.z * ragged);
+  }
+  geometry.computeVertexNormals();
+  return geometry;
+}
 
 const bloodLevel = {
   id: 'vessel',
   name: 'Blood Vessel',
-  description: 'Red and white blood cells drifting in a vessel.',
+  description: 'Red cells and platelets flowing past a white cell that rolls along the vessel wall.',
   clearColor: 0x2b0306,
 
   setup(root, scene) {
@@ -438,25 +596,41 @@ const bloodLevel = {
     scene.background = this.textures[0];
     scene.fog = new THREE.Fog(0x2b0306, 7, 22);
 
+    const wall = makeVesselWall(this.textures);
+    this.wallMap = wall.material.map;
+
+    const lanes = makeLanes();
     this.cells = new THREE.InstancedMesh(
-      makeRedCellGeometry(0.7),
+      makeRedCellGeometry(RED_RADIUS, 12, 28),
       new THREE.MeshStandardMaterial({
         color: 0xcc2222, roughness: 0.4, metalness: 0.0, transparent: true, opacity: 0.85,
       }),
-      CELL_COUNT
+      RED_COUNT
     );
-    this.cellData = Array.from({ length: CELL_COUNT }, () => ({
-      position: new THREE.Vector3(rand(...BOUNDS.x), rand(...BOUNDS.y), rand(...BOUNDS.z)),
-      velocity: new THREE.Vector3(randSpread(0.6), randSpread(0.6), randSpread(0.3)),
+    this.cellData = fillLanes(lanes.red, RED_COUNT).map((cell) => ({
+      ...cell,
       rotation: new THREE.Euler(rand(0, Math.PI * 2), rand(0, Math.PI * 2), rand(0, Math.PI * 2)),
-      tumble: new THREE.Vector2(randSpread(0.9), randSpread(0.9)),
-      scale: rand(0.8, 1.2),
+      tumble: new THREE.Vector2(randSpread(0.7), randSpread(0.7)),
+      scale: rand(0.95, 1.05),
+    }));
+
+    this.platelets = new THREE.InstancedMesh(
+      makePlateletGeometry(),
+      new THREE.MeshStandardMaterial({ color: 0xf0d9a8, roughness: 0.6 }),
+      PLATELET_COUNT
+    );
+    this.plateletData = fillLanes(lanes.platelet, PLATELET_COUNT).map((cell) => ({
+      ...cell,
+      rotation: new THREE.Euler(rand(0.5, 1.6), rand(0, Math.PI * 2), rand(-0.6, 0.6)),
+      tumble: new THREE.Vector2(randSpread(0.8), randSpread(0.8)),
+      scale: rand(0.85, 1.15),
     }));
 
     this.whiteCell = new THREE.Mesh(
-      makeWhiteCellGeometry(1.1),
-      new THREE.MeshPhysicalMaterial({ color: 0xeeeedd, roughness: 0.7 })
+      makeWhiteCellGeometry(WHITE_RADIUS),
+      new THREE.MeshPhysicalMaterial({ color: 0xeeeedd, vertexColors: true, roughness: 0.7 })
     );
+    this.whiteCell.position.set(0, WHITE_Y, 0);
 
     const key = new THREE.DirectionalLight(0xffe2c4, 2.4);
     key.position.set(4, 5, 6);
@@ -465,44 +639,40 @@ const bloodLevel = {
     root.add(new THREE.AmbientLight(0xff6a6a, 0.8), key, fill);
 
     this.dummy = new THREE.Object3D();
-    this.time = 0;
-    root.add(this.cells, this.whiteCell);
+    root.add(wall, makeVesselRim(), this.cells, this.platelets, this.whiteCell);
     this.focusObject = this.whiteCell; // the zoom heads for this cell
     this.update(0);
   },
 
-  update(delta) {
-    this.time += delta;
-    // Far-to-near order, so the translucent cells blend correctly
-    this.cellData.sort((a, b) => a.position.z - b.position.z);
-    this.cellData.forEach((cell, i) => {
-      cell.position.addScaledVector(cell.velocity, delta);
-      for (const axis of ['x', 'y', 'z']) {
-        const [min, max] = BOUNDS[axis];
-        if (cell.position[axis] < min || cell.position[axis] > max) {
-          cell.position[axis] = clamp(cell.position[axis], min, max);
-          cell.velocity[axis] *= -1;
-        }
-      }
+  // Moves cells along their lanes and writes their instance matrices.
+  flow(mesh, cells, delta) {
+    cells.forEach((cell, i) => {
+      cell.x += cell.lane.speed * delta;
+      if (cell.x >= LOOP_HALF) cell.x -= 2 * LOOP_HALF;
       cell.rotation.x += cell.tumble.x * delta;
       cell.rotation.z += cell.tumble.y * delta;
-      this.dummy.position.copy(cell.position);
+      const fade = clamp((LOOP_HALF - Math.abs(cell.x)) / LOOP_FADE, 0, 1);
+      this.dummy.position.set(cell.x, cell.lane.y, cell.lane.z);
       this.dummy.rotation.copy(cell.rotation);
-      this.dummy.scale.setScalar(cell.scale);
+      this.dummy.scale.setScalar(cell.scale * fade);
       this.dummy.updateMatrix();
-      this.cells.setMatrixAt(i, this.dummy.matrix);
+      mesh.setMatrixAt(i, this.dummy.matrix);
     });
-    this.cells.instanceMatrix.needsUpdate = true;
-    this.whiteCell.position.set(
-      2 + Math.sin(this.time * 0.25) * 0.8,
-      0.5 + Math.cos(this.time * 0.19) * 0.6,
-      0
-    );
+    mesh.instanceMatrix.needsUpdate = true;
+  },
+
+  update(delta) {
+    this.flow(this.cells, this.cellData, delta);
+    this.flow(this.platelets, this.plateletData, delta);
+    // The wall slides left and the white cell turns clockwise at the matching rate: rolling, no skidding
+    this.wallMap.offset.y = (this.wallMap.offset.y - (WALL_SLIDE * delta) / WALL_TILE) % 1;
+    this.whiteCell.rotation.z -= (WALL_SLIDE * delta) / WHITE_RADIUS;
   },
 
   teardown(root) {
     disposeLevel(root, this.textures);
-    this.textures = this.cells = this.cellData = this.whiteCell = null;
+    this.textures = this.wallMap = this.cells = this.cellData = this.platelets = this.plateletData = null;
+    this.whiteCell = null;
   },
 };
 
