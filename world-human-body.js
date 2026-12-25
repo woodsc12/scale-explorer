@@ -456,6 +456,9 @@ const epidermisLevel = {
     back.position.set(0, -5, -1);
     root.add(new THREE.AmbientLight(0xffe0d6, 0.75), key, back, body, nuclei, this.flakes);
 
+    this.focusObject = new THREE.Object3D(); // lower edge of the basal layer, where the dermis begins
+    this.focusObject.position.set(0, -2.15, 0);
+
     this.dummy = dummy;
     this.time = 0;
     this.update(0);
@@ -494,10 +497,10 @@ function wavyCurve(swayX, rateX, swayZ, rateZ) {
   return new THREE.CatmullRomCurve3(points);
 }
 
-function makeStrand(childId, x, curve, radius, outlineRadius, material) {
+function makeStrand(x, curve, radius, material) {
   const mesh = new THREE.Mesh(new THREE.TubeGeometry(curve, 100, radius, 12), material);
   mesh.position.x = x;
-  return { childId, mesh, outlineGeometry: new THREE.TubeGeometry(curve, 36, outlineRadius, 6), labelY: 2.5 }; // coarse, so it reads as an outline
+  return mesh;
 }
 
 const dermisLevel = {
@@ -528,19 +531,19 @@ const dermisLevel = {
       phase: rand(0, Math.PI * 2),
     }));
 
-    const capillary = makeStrand('vessel', -2.2, wavyCurve(0.4, 1.1, 0.3, 1.7), 0.34, 0.44,
+    const capillary = makeStrand(-2.2, wavyCurve(0.4, 1.1, 0.3, 1.7), 0.34,
       new THREE.MeshStandardMaterial({ color: 0xc01c24, roughness: 0.35 }));
-    const nerve = makeStrand('nerve', 2.2, wavyCurve(0.25, 1.6, 0.2, 2.3), 0.12, 0.24,
+    const nerve = makeStrand(2.2, wavyCurve(0.25, 1.6, 0.2, 2.3), 0.12,
       new THREE.MeshStandardMaterial({
         color: 0xc8dc40, roughness: 0.5, emissive: 0x8a9c18, emissiveIntensity: 0.35,
       }));
-    this.branchObjects = [capillary, nerve];
+    this.focusObject = capillary; // leads to the blood vessel level
 
     const key = new THREE.DirectionalLight(0xfff0e0, 1.8);
     key.position.set(-3, 4, 5);
     const rim = new THREE.DirectionalLight(0xff8a70, 0.8);
     rim.position.set(5, -2, 1);
-    root.add(new THREE.AmbientLight(0xffd8d0, 0.7), key, rim, this.collagen, capillary.mesh, nerve.mesh);
+    root.add(new THREE.AmbientLight(0xffd8d0, 0.7), key, rim, this.collagen, capillary, nerve);
 
     this.dummy = new THREE.Object3D();
     this.time = 0;
@@ -562,16 +565,16 @@ const dermisLevel = {
 
   teardown(root) {
     disposeLevel(root, this.textures);
-    this.textures = this.collagen = this.fibreData = this.branchObjects = null;
+    this.textures = this.collagen = this.fibreData = null;
   },
 };
 
 // ──────────────────────────── Placeholders ────────────────────────
 // Stand-ins until each real scene is built: a ring of small shapes in the level's colour, and either
-// one central shape or, at a branch point, one shape per path.
+// one central shape or several side by side. The first of those is the one the zoom heads into.
 const RING_COUNT = 24;
 
-function placeholder({ background, color, branches }) {
+function placeholder({ background, color, shapes }) {
   return {
     clearColor: background,
 
@@ -593,24 +596,19 @@ function placeholder({ background, color, branches }) {
       }
       root.add(this.ring);
 
-      if (branches) {
-        this.branchObjects = branches.map((branch, i) => {
-          const mesh = new THREE.Mesh(branch.geometry(), material(branch.color));
-          mesh.position.x = (i - (branches.length - 1) / 2) * 4.4;
-          root.add(mesh);
-          return { childId: branch.childId, mesh };
-        });
-      } else {
-        this.centre = new THREE.Mesh(new THREE.TorusKnotGeometry(0.9, 0.3, 96, 12), material(color));
-        this.focusObject = this.centre;
-        root.add(this.centre);
-      }
+      const list = shapes ?? [{ geometry: () => new THREE.TorusKnotGeometry(0.9, 0.3, 96, 12), color }];
+      this.shapes = list.map((shape, i) => {
+        const mesh = new THREE.Mesh(shape.geometry(), material(shape.color));
+        mesh.position.x = (i - (list.length - 1) / 2) * 4.4;
+        root.add(mesh);
+        return mesh;
+      });
+      this.focusObject = this.shapes[0];
     },
 
     update(delta) {
       this.ring.rotation.z += delta * 0.05;
-      if (this.centre) this.centre.rotation.y += delta * 0.4;
-      for (const { mesh } of this.branchObjects ?? []) mesh.rotation.y += delta * 0.3;
+      for (const mesh of this.shapes) mesh.rotation.y += delta * 0.4;
     },
 
     teardown(root) {
@@ -621,9 +619,9 @@ function placeholder({ background, color, branches }) {
 
 // ───────────────────────────── Level tree ─────────────────────────
 // createScene() builds a fresh, independent copy of a level; dispose() frees everything it made.
-function defineLevel(behaviour, { id, name, scaleLabel, children = [], defaultChild = children[0] ?? null }) {
+function defineLevel(behaviour, { id, name, scaleLabel, child = null }) {
   return {
-    id, name, scaleLabel, children, defaultChild,
+    id, name, scaleLabel, child,
     createScene() {
       const instance = Object.create(behaviour); // per-scene state lands here, not on the shared object
       const scene = new THREE.Scene();
@@ -635,7 +633,6 @@ function defineLevel(behaviour, { id, name, scaleLabel, children = [], defaultCh
         root,
         camera: new THREE.PerspectiveCamera(50, 1, 0.1, 100),
         clearColor: behaviour.clearColor,
-        branchObjects: instance.branchObjects ?? [],
         focusObject: instance.focusObject ?? null,
         update: (delta) => instance.update(delta),
         dispose: () => instance.teardown(root),
@@ -644,42 +641,43 @@ function defineLevel(behaviour, { id, name, scaleLabel, children = [], defaultCh
   };
 }
 
-// The first entry is the top of the tree.
+// One path, from the first entry down through each level's child. The levels at the end are not on it.
 export const LEVELS = [
   defineLevel(skinLevel, {
-    id: 'skin', name: 'Skin Surface', scaleLabel: '~5 mm', children: ['epidermis'],
+    id: 'skin', name: 'Skin Surface', scaleLabel: '~5 mm', child: 'epidermis',
   }),
   defineLevel(epidermisLevel, {
-    id: 'epidermis', name: 'Epidermis', scaleLabel: '~0.5 mm', children: ['dermis'],
+    id: 'epidermis', name: 'Epidermis', scaleLabel: '~0.5 mm', child: 'dermis',
   }),
   defineLevel(dermisLevel, {
-    id: 'dermis', name: 'Dermis', scaleLabel: '~100 μm', children: ['vessel', 'nerve'], defaultChild: 'vessel',
+    id: 'dermis', name: 'Dermis', scaleLabel: '~100 μm', child: 'vessel',
   }),
   defineLevel(bloodLevel, {
-    id: 'vessel', name: 'Blood Vessel', scaleLabel: '~50 μm', children: ['wbc'],
-  }),
-  defineLevel(placeholder({ background: 0x14200c, color: 0xc8d848 }), {
-    id: 'nerve', name: 'Nerve Fiber', scaleLabel: '~20 μm', children: ['synapse'],
+    id: 'vessel', name: 'Blood Vessel', scaleLabel: '~50 μm', child: 'wbc-surface',
   }),
   defineLevel(placeholder({ background: 0x2a1c22, color: 0xeeeedd }), {
-    id: 'wbc', name: 'White Blood Cell Surface', scaleLabel: '~10 μm', children: ['cell-interior'],
-  }),
-  defineLevel(placeholder({ background: 0x0c1c24, color: 0x6fd0e0 }), {
-    id: 'synapse', name: 'Synapse', scaleLabel: '~1 μm',
+    id: 'wbc-surface', name: 'White Blood Cell Surface', scaleLabel: '~10 μm', child: 'cell-interior',
   }),
   defineLevel(placeholder({
     background: 0x101a2c,
     color: 0x88aacc,
-    branches: [
-      { childId: 'nucleus', color: 0x6a55c0, geometry: () => new THREE.SphereGeometry(1.2, 32, 24) },
-      { childId: 'mitochondria', color: 0xa84a32, geometry: () => new THREE.CapsuleGeometry(0.55, 1.2, 8, 16) },
+    shapes: [
+      { color: 0x6a55c0, geometry: () => new THREE.SphereGeometry(1.2, 32, 24) },
+      { color: 0xa84a32, geometry: () => new THREE.CapsuleGeometry(0.55, 1.2, 8, 16) },
     ],
   }), {
-    id: 'cell-interior', name: 'Cell Interior', scaleLabel: '~8 μm',
-    children: ['nucleus', 'mitochondria'], defaultChild: 'nucleus',
+    id: 'cell-interior', name: 'Cell Interior', scaleLabel: '~8 μm', child: 'nucleus',
   }),
   defineLevel(placeholder({ background: 0x140c2a, color: 0x8a6ae0 }), {
     id: 'nucleus', name: 'Nucleus', scaleLabel: '~5 μm',
+  }),
+
+  // Off the path for now
+  defineLevel(placeholder({ background: 0x14200c, color: 0xc8d848 }), {
+    id: 'nerve', name: 'Nerve Fiber', scaleLabel: '~20 μm', child: 'synapse',
+  }),
+  defineLevel(placeholder({ background: 0x0c1c24, color: 0x6fd0e0 }), {
+    id: 'synapse', name: 'Synapse', scaleLabel: '~1 μm',
   }),
   defineLevel(placeholder({ background: 0x2a1408, color: 0xd07838 }), {
     id: 'mitochondria', name: 'Mitochondrion', scaleLabel: '~1 μm',

@@ -1,20 +1,17 @@
-// Hand input: one hand pushes toward or pulls away from the camera to zoom, the other points left
-// or right to choose a path. Implements the InputAdapter interface: init(), read(delta), destroy().
+// Hand input: one hand, either one, pushes toward the camera to zoom in and pulls away to zoom out.
+// Implements the InputAdapter interface: init(), read(delta), destroy().
 // Camera frames are processed in this browser tab by MediaPipe; this code does not send them anywhere.
 
 const VISION_BASE = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18';
 const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
 const DETECT_HZ = 30;
-// MediaPipe's handedness label for each job. Its docs say the labels match the user's own hands on an
-// unmirrored image, which is what it is given here. If your hands come out swapped, swap these two.
-const ZOOM_HAND = 'Right';
-const SELECT_HAND = 'Left';
 const WRIST = 0;
-const INDEX_TIP = 8;
 const FINGERTIPS = [4, 8, 12, 16, 20];
 const FINGER_CHAIN = [WRIST, 9, 10, 11, 12];  // hand length, unchanged by curling the fingers
 const PALM_BONES = [[0, 5], [0, 9], [0, 17], [5, 17]]; // rigid: making a fist does not move them
+const PALM_POINTS = [WRIST, 5, 9, 17];        // their mean is where the palm is
+const HAND_JUMP = 0.15;                       // palm movement between detections (frame widths) too big to be one hand
 const FIST_CLOSE = 0.55;                      // mean fingertip reach ÷ hand length
 const FIST_OPEN = 0.65;                       // higher than close, so it cannot flicker
 const LEVEL_DEPTH = 0.35;                     // change in ln(apparent size) worth one level
@@ -23,8 +20,6 @@ const DEPTH_ALPHA = 0.25;                     // per 30 Hz detection
 const AVERAGE_FRAMES = 3;
 const STILL_TOLERANCE = 0.012;                // raw depth change that counts as movement
 const STILL_FRAMES = 10;                      // window of detections checked for movement
-const POINT_TRIGGER = 0.08;                   // index tip to wrist, sideways, in frame widths
-const POINT_RELEASE = 0.05;                   // back inside this before the next selection
 const STALE_AFTER = 0.5;                      // seconds without a camera frame → stop zooming
 const HINT_SECONDS = 10;
 
@@ -58,11 +53,7 @@ export class HandsAdapter {
     this.lastResult = -Infinity;
     this.lastVideoTime = -1;
     this.handCount = 0;
-    this.present = { zoom: false, select: false };
     this.fist = false;
-    this.atBranch = false;                    // set by the app: is there a path to choose?
-    this.pointArmed = true;                   // false until the pointing hand returns to neutral
-    this.pointDirection = null;               // -1 or 1 until the next read() takes it
     this.reset();
   }
 
@@ -72,6 +63,7 @@ export class HandsAdapter {
     this.depth = null;
     this.recent = [];                         // last raw depths, for the stillness check
     this.zoomIntent = 0;
+    this.palm = null;
   }
 
   async init() {
@@ -95,7 +87,7 @@ export class HandsAdapter {
     const create = (delegate) => HandLandmarker.createFromOptions(fileset, {
       baseOptions: { modelAssetPath: MODEL_URL, delegate },
       runningMode: 'VIDEO',
-      numHands: 2,
+      numHands: 1,
     });
     try {
       this.landmarker = await create('GPU');
@@ -117,42 +109,29 @@ export class HandsAdapter {
       this.processResult(this.landmarker.detectForVideo(this.video, now), now, aspect);
     }
     if (now - this.lastResult > STALE_AFTER * 1000) this.reset(); // frozen camera
-    const pointDirection = this.pointDirection;
-    this.pointDirection = null;               // each gesture is reported once
-    return { zoomIntent: this.zoomIntent, pointDirection };
+    return { zoomIntent: this.zoomIntent };
   }
 
-  // Pure logic from here: a detection result in, zoomIntent and pointDirection out.
+  // Pure logic from here: a detection result in, zoomIntent out.
   processResult(result, now, aspect = 0.75) {
     const dt = this.lastResult === -Infinity ? 0 : Math.min((now - this.lastResult) / 1000, 0.2);
     this.lastResult = now;
-    const hands = result.landmarks ?? [];
-    const labels = result.handedness ?? result.handednesses ?? [];
-    const find = (name) => hands.findIndex((_, i) => labels[i]?.[0]?.categoryName === name);
-    const zoomHand = find(ZOOM_HAND);
-    const selectHand = find(SELECT_HAND);
-    this.handCount = Math.min(hands.length, 2);
-    this.present = { zoom: zoomHand >= 0, select: selectHand >= 0 };
-
-    if (selectHand >= 0 && this.atBranch) this.processPointing(hands[selectHand]);
-
-    if (zoomHand < 0) {
+    const points = result.landmarks?.[0];
+    this.handCount = points ? 1 : 0;
+    if (!points) {
       this.fist = false;
-      this.reset();
+      this.reset();                           // the next hand starts from a fresh baseline
       return;
     }
-    this.processZoom(hands[zoomHand], result.worldLandmarks?.[zoomHand], dt, aspect);
-  }
 
-  processPointing(points) {
-    // The camera image is not mirrored, so the user's right is toward smaller x
-    const offset = points[WRIST].x - points[INDEX_TIP].x;
-    if (Math.abs(offset) < POINT_RELEASE) {
-      this.pointArmed = true;
-    } else if (this.pointArmed && Math.abs(offset) > POINT_TRIGGER) {
-      this.pointArmed = false;
-      this.pointDirection = Math.sign(offset);
-    }
+    // Position only, so a fast push (a big change of size) still zooms
+    const palm = {
+      x: mean(PALM_POINTS.map((i) => points[i].x)),
+      y: mean(PALM_POINTS.map((i) => points[i].y)) * aspect,
+    };
+    if (this.palm && Math.hypot(palm.x - this.palm.x, palm.y - this.palm.y) > HAND_JUMP) this.reset();
+    this.processZoom(points, result.worldLandmarks?.[0], dt, aspect);
+    this.palm = palm;
   }
 
   processZoom(points, world, dt, aspect) {
@@ -187,8 +166,6 @@ export class HandsAdapter {
   getStatus() {
     return {
       hands: this.handCount,
-      zoomHand: this.present.zoom,
-      choosing: this.atBranch && this.present.select,
       fist: this.fist,
       level: this.zoomIntent,                 // -1 to +1, for the indicator bar
     };
@@ -226,18 +203,16 @@ export class HandsStatus {
 
     // Shown once per activation: a new HandsStatus is created each time hands are enabled
     this.hint = document.createElement('div');
-    this.hint.textContent = 'Right hand: push/pull to zoom | Left hand: point to choose path';
+    this.hint.textContent = 'Push/pull your hand to zoom | Close fist to reposition';
     this.hint.style.cssText = 'position:fixed;top:58px;right:8px;padding:4px 8px;font:12px system-ui,sans-serif;'
       + 'color:#fff;background:rgba(0,0,0,0.55);pointer-events:none;transition:opacity 1s';
     document.body.appendChild(this.hint);
     this.hintTimer = setTimeout(() => { this.hint.style.opacity = 0; }, HINT_SECONDS * 1000);
   }
 
-  update({ hands, zoomHand, choosing, fist, level }) {
+  update({ hands, fist, level }) {
     const [label, color] = hands === 0 ? ['❌ No hands', '#f66']
-      : fist ? ['✊ Repositioning', '#8cf']
-      : choosing ? ['👈👉 Point to choose', '#d9f']
-      : zoomHand ? ['🤚➡️ Push to zoom', '#6f6'] : ['✋ Show right hand', '#fd5'];
+      : fist ? ['✊ Repositioning', '#8cf'] : ['🤚➡️ Push to zoom', '#6f6'];
     if (this.text.textContent !== label) this.text.textContent = label;
     this.text.style.color = color;
     // Grows from the centre: right = zooming in, left = zooming out
