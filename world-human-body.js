@@ -1212,6 +1212,20 @@ function openEntryMembrane(mesh, hole) {
   mesh.geometry.computeVertexNormals();
 }
 
+// What is in and on the nucleus envelope, as seen from the cytoplasm. Also used on the way into the Nucleus level, so the two line up.
+function makeNucleusParts() {
+  const lip = solid(0xe4d4ff);
+  const [rings, holes] = makePores();
+  return {
+    inner: new THREE.Mesh(makeOpenSphere(NUCLEUS_INNER, 40, 24), solid(0x5c409a, { side: THREE.DoubleSide })),
+    lips: [makeWindowLip(NUCLEUS_RADIUS, lip), makeWindowLip(NUCLEUS_INNER, lip)],
+    chromatin: makeChromatin(), rings, holes,
+  };
+}
+
+// Camera distance from the nucleus centre while zooming from Cell Interior into the Nucleus.
+const nucleusCameraZ = (progress) => NUCLEUS_RADIUS + (8 - NUCLEUS_RADIUS) * Math.pow(0.06, progress);
+
 const cellInteriorLevel = {
   clearColor: 0x23101f,
 
@@ -1219,8 +1233,7 @@ const cellInteriorLevel = {
     this.textures = [makeGradientTexture(['#2a1426', '#44223a', '#26111f'])];
     scene.background = this.textures[0];
 
-    const envelope = solid(0x7c5cb8, { side: THREE.DoubleSide });
-    const lip = solid(0xe4d4ff);
+    const nucleus = makeNucleusParts();
     this.entry = makeEntryMembrane();
     this.entry.visible = false;
     this.mitochondria = makeMitochondria();
@@ -1231,10 +1244,8 @@ const cellInteriorLevel = {
     fill.position.set(-6, -2, 3);
     root.add(
       new THREE.AmbientLight(0xff6a6a, 0.8), key, fill,
-      new THREE.Mesh(makeOpenSphere(NUCLEUS_RADIUS, 56, 32), envelope),
-      new THREE.Mesh(makeOpenSphere(NUCLEUS_INNER, 40, 24), solid(0x5c409a, { side: THREE.DoubleSide })),
-      makeWindowLip(NUCLEUS_RADIUS, lip), makeWindowLip(NUCLEUS_INNER, lip),
-      makeChromatin(), ...makePores(),
+      new THREE.Mesh(makeOpenSphere(NUCLEUS_RADIUS, 56, 32), solid(0x7c5cb8, { side: THREE.DoubleSide })),
+      nucleus.inner, ...nucleus.lips, nucleus.chromatin, nucleus.rings, nucleus.holes,
       makeEndoplasmicReticulum(), makeRibosomes(), ...this.mitochondria,
       // The edge of the cell, just in view at the sides
       new THREE.Mesh(new THREE.TorusGeometry(CELL_RADIUS, 0.07, 5, 96), solid(0xd9b8b4)),
@@ -1266,12 +1277,314 @@ const cellInteriorLevel = {
   // Going on: the camera closes in on the nucleus and stops short of it.
   outgoingPose(progress) {
     this.entry.visible = false;
-    return { scale: 1, cameraZ: NUCLEUS_RADIUS + (8 - NUCLEUS_RADIUS) * Math.pow(0.2, progress) };
+    return { scale: 1, cameraZ: nucleusCameraZ(progress) };
   },
 
   teardown(root) {
     disposeLevel(root, this.textures);
     this.textures = this.entry = this.mitochondria = null;
+  },
+};
+
+// ──────────────────────────── Nucleus ─────────────────────────────
+// Inside the nucleus, cut through like a section in an electron microscope image. Colour is artistic.
+// The view is about 5 μm tall, so one unit is about 0.67 μm.
+const SECTION_OUTER = 3.65;       // the cut envelope; the nucleus is about 5 μm across
+const SECTION_INNER = 3.47;       // NOT TO SCALE: the two membranes are really about 0.04 μm apart
+const SECTION_PORES = 16;
+const WALL_PORES = 60;
+const FIBRE_COUNT = 96;
+const CLUMP_COUNT = 300;
+const GRANULE_COUNT = 300;
+const NUCLEOLUS = new THREE.Vector3(-0.55, 0.25, 0.2);
+const NUCLEOLUS_RADIUS = 0.9;     // about 1.2 μm across
+
+// The cut edge of the envelope: two membranes with a gap at each pore, joined by the pore complex.
+function makeSection() {
+  const step = (Math.PI * 2) / SECTION_PORES;
+  const gap = 0.07;               // radians, about 0.17 μm
+  const material = solid(0xd9c6fa);
+  const meshes = [SECTION_OUTER, SECTION_INNER].map((radius) => new THREE.InstancedMesh(
+    new THREE.TorusGeometry(radius, 0.045, 5, 16, step - gap), material, SECTION_PORES));
+  const nubs = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.075, 1), solid(0xb596e4), SECTION_PORES * 2);
+  const dummy = new THREE.Object3D();
+  for (let i = 0; i < SECTION_PORES; i++) {
+    dummy.position.set(0, 0, 0);
+    dummy.rotation.set(0, 0, i * step + gap / 2);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    meshes.forEach((mesh) => mesh.setMatrixAt(i, dummy.matrix));
+    for (const side of [0, 1]) {
+      const angle = i * step + (side ? gap / 2 : -gap / 2);
+      const radius = (SECTION_OUTER + SECTION_INNER) / 2;
+      dummy.position.set(Math.cos(angle) * radius, Math.sin(angle) * radius, 0);
+      dummy.rotation.set(0, 0, angle);
+      dummy.scale.set(1.7, 0.6, 1); // bridges the two membranes
+      dummy.updateMatrix();
+      nubs.setMatrixAt(i * 2 + side, dummy.matrix);
+    }
+  }
+  return [...meshes, nubs];
+}
+
+// The far half of the envelope, seen from inside, with its pores.
+function makeFarWall() {
+  const wall = new THREE.Mesh(
+    new THREE.SphereGeometry(SECTION_OUTER, 48, 24, 0, Math.PI * 2, 0, Math.PI / 2).rotateX(-Math.PI / 2),
+    solid(0x4a2f78, { side: THREE.BackSide }));
+  const rings = new THREE.InstancedMesh(new THREE.TorusGeometry(0.09, 0.035, 4, 8), solid(0x8d6fc4), WALL_PORES);
+  const holes = new THREE.InstancedMesh(new THREE.CircleGeometry(0.065, 8), solid(0x1c0f38), WALL_PORES);
+  const dummy = new THREE.Object3D();
+  const towards = new THREE.Vector3(0, 0, 1);
+  const n = new THREE.Vector3();
+  for (let i = 0; i < WALL_PORES; i++) {
+    const z = -(i + 0.5) / WALL_PORES * 0.92 - 0.06;
+    const around = Math.sqrt(1 - z * z);
+    n.set(Math.cos(i * 2.4) * around, Math.sin(i * 2.4) * around, z);
+    dummy.position.copy(n).multiplyScalar(SECTION_OUTER - 0.03);
+    dummy.quaternion.setFromUnitVectors(towards, n.clone().negate());
+    dummy.updateMatrix();
+    rings.setMatrixAt(i, dummy.matrix);
+    holes.setMatrixAt(i, dummy.matrix);
+  }
+  return [wall, rings, holes];
+}
+
+// Chromatin fibres, looser towards the middle. NOT TO SCALE: drawn about five times as thick as the
+// 0.01 μm fibre. Four wiggly shapes are repeated at random turns.
+function makeFibres() {
+  const colour = [0x9f7cd8, 0x8660c0, 0xb493e2, 0x7450ae];
+  const dummy = new THREE.Object3D();
+  return colour.map((hex, shape) => {
+    const points = Array.from({ length: 8 }, (_, i) => new THREE.Vector3(
+      -0.7 + i * 0.2 + (seeded(i, 50 + shape) - 0.5) * 0.3,
+      (seeded(i, 60 + shape) - 0.5) * 0.5,
+      (seeded(i, 70 + shape) - 0.5) * 0.5));
+    const count = FIBRE_COUNT / colour.length;
+    const mesh = new THREE.InstancedMesh(
+      new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points), 24, 0.035, 4), solid(hex), count);
+    for (let i = 0; i < count; i++) {
+      const k = i * colour.length + shape;
+      // Spread evenly over the disc, kept inside the envelope
+      const radius = 2.75 * Math.sqrt((k + 0.5) / FIBRE_COUNT), angle = k * 2.4;
+      dummy.position.set(Math.cos(angle) * radius, Math.sin(angle) * radius, -1.5 + 1.4 * seeded(k, 80));
+      dummy.rotation.set(seeded(k, 81) * 6.3, seeded(k, 82) * 6.3, seeded(k, 83) * 6.3);
+      dummy.scale.setScalar(0.75 + 0.35 * seeded(k, 84));
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+    }
+    return mesh;
+  });
+}
+
+// Dense chromatin (heterochromatin) packed against the envelope, as in lymphocytes.
+function makeClumps() {
+  const geometry = new THREE.IcosahedronGeometry(1, 0);
+  const { position, normal } = geometry.attributes;
+  for (let i = 0; i < position.count; i++) { // smooth shading: soft clumps, not faceted stones
+    normal.setXYZ(i, position.getX(i), position.getY(i), position.getZ(i));
+  }
+  const mesh = new THREE.InstancedMesh(geometry, solid(0x4b2a7c), CLUMP_COUNT);
+  const dummy = new THREE.Object3D();
+  for (let i = 0; i < CLUMP_COUNT; i++) {
+    const angle = (i / CLUMP_COUNT) * Math.PI * 2 + (seeded(i, 90) - 0.5) * 0.1;
+    // Thicker in some places than others
+    const depth = 0.3 + 0.35 * Math.max(0, Math.sin(angle * 5 + 1) + Math.sin(angle * 3));
+    const radius = SECTION_INNER - 0.12 - seeded(i, 91) * depth;
+    dummy.position.set(Math.cos(angle) * radius, Math.sin(angle) * radius, -0.5 + 0.7 * seeded(i, 92));
+    dummy.rotation.set(seeded(i, 93) * 6.3, seeded(i, 94) * 6.3, 0);
+    dummy.scale.setScalar(0.08 + 0.12 * seeded(i, 95));
+    dummy.updateMatrix();
+    mesh.setMatrixAt(i, dummy.matrix);
+  }
+  return mesh;
+}
+
+// The nucleolus, where ribosomes are assembled: a dense lumpy body with a grainy surface.
+function makeNucleolus() {
+  const lumps = (n) => NUCLEOLUS_RADIUS
+    * (1 + 0.09 * Math.sin(n.x * 5 + 1) * Math.sin(n.y * 6) * Math.sin(n.z * 4 + 2) + 0.04 * Math.sin(n.x * 11 + n.y * 9));
+  const geometry = new THREE.IcosahedronGeometry(1, 12);
+  const { position, normal } = geometry.attributes;
+  const n = new THREE.Vector3();
+  for (let i = 0; i < position.count; i++) {
+    n.fromBufferAttribute(position, i).normalize();
+    normal.setXYZ(i, n.x, n.y, n.z); // smooth shading
+    n.multiplyScalar(lumps(n));
+    position.setXYZ(i, n.x, n.y, n.z);
+  }
+  const body = new THREE.Mesh(geometry, solid(0x5a1e8c, { emissive: 0x1c0630 }));
+  body.position.copy(NUCLEOLUS);
+  const granules = new THREE.InstancedMesh(new THREE.OctahedronGeometry(0.055, 0), solid(0x9a58c8), GRANULE_COUNT);
+  const dummy = new THREE.Object3D();
+  for (let i = 0; i < GRANULE_COUNT; i++) {
+    const y = 1 - (2 * i + 1) / GRANULE_COUNT, around = Math.sqrt(1 - y * y);
+    n.set(Math.cos(i * 2.4) * around, y, Math.sin(i * 2.4) * around);
+    dummy.position.copy(n).multiplyScalar(lumps(n)).add(NUCLEOLUS);
+    dummy.scale.setScalar(0.6 + 0.9 * seeded(i, 96));
+    dummy.updateMatrix();
+    granules.setMatrixAt(i, dummy.matrix);
+  }
+  return [body, granules];
+}
+
+// The envelope on the way in: the same sphere as in Cell Interior, with the pore nearest the middle
+// widening until it is past the screen. NOT TO SCALE: a real pore does not stretch.
+const SHELL_SPOKES = 64;
+const SHELL_AXIS = new THREE.Vector3(Math.sqrt(1 - (1 - (0.5 / 165) * 1.3) ** 2), 0, 1 - (0.5 / 165) * 1.3); // pore 0
+const SHELL_RIM = [[0, 1.9], [0.008, 1.9], [0.014, 0.45], [0.02, 1.7], [0.032, 1]]; // [angle out, brightness]
+const SHELL_STEPS = 26;
+
+function makeShell() {
+  const bands = SHELL_RIM.length + SHELL_STEPS;
+  const index = [];
+  for (let i = 0; i < SHELL_SPOKES; i++) {
+    for (let j = 0; j < bands - 1; j++) {
+      const a = i * bands + j, b = ((i + 1) % SHELL_SPOKES) * bands + j;
+      index.push(a, b + 1, a + 1, a, b, b + 1); // facing outwards
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  for (const name of ['position', 'normal', 'color']) {
+    geometry.setAttribute(name, new THREE.BufferAttribute(new Float32Array(SHELL_SPOKES * bands * 3), 3));
+  }
+  geometry.setIndex(index);
+  const mesh = new THREE.Mesh(geometry, solid(0x7c5cb8, { vertexColors: true, side: THREE.DoubleSide }));
+  mesh.frustumCulled = false; // it is reshaped as the pore opens
+  return mesh;
+}
+
+// hole: the opening's angle from the pore's axis. 0 is closed.
+function openShell(mesh, hole) {
+  const { position, normal, color } = mesh.geometry.attributes;
+  const across = new THREE.Vector3(0, 1, 0);
+  const side = new THREE.Vector3().crossVectors(across, SHELL_AXIS);
+  const n = new THREE.Vector3(), away = new THREE.Vector3();
+  const rim = Math.min(1, hole / 0.022);
+  const bands = SHELL_RIM.length + SHELL_STEPS;
+  for (let i = 0; i < SHELL_SPOKES; i++) {
+    const turn = (i / SHELL_SPOKES) * Math.PI * 2;
+    for (let j = 0; j < bands; j++) {
+      const inRim = j < SHELL_RIM.length;
+      const edge = hole + SHELL_RIM[SHELL_RIM.length - 1][0];
+      const polar = inRim ? hole + SHELL_RIM[j][0] : edge + (2.5 - edge) * ((j - SHELL_RIM.length + 1) / SHELL_STEPS);
+      const bright = inRim ? 1 + (SHELL_RIM[j][1] - 1) * rim : 1;
+      n.copy(SHELL_AXIS).multiplyScalar(Math.cos(polar))
+        .addScaledVector(across, Math.sin(polar) * Math.cos(turn))
+        .addScaledVector(side, Math.sin(polar) * Math.sin(turn));
+      // Cut out the same window as Cell Interior: points inside it move to its edge
+      const from = n.angleTo(WINDOW_AXIS);
+      if (from < WINDOW_ANGLE) {
+        away.copy(n).addScaledVector(WINDOW_AXIS, -n.dot(WINDOW_AXIS)).normalize();
+        n.copy(WINDOW_AXIS).multiplyScalar(Math.cos(WINDOW_ANGLE)).addScaledVector(away, Math.sin(WINDOW_ANGLE));
+      }
+      const k = i * bands + j;
+      normal.setXYZ(k, n.x, n.y, n.z);
+      position.setXYZ(k, n.x * NUCLEUS_RADIUS, n.y * NUCLEUS_RADIUS, n.z * NUCLEUS_RADIUS);
+      color.setXYZ(k, bright, bright, bright);
+    }
+  }
+  position.needsUpdate = normal.needsUpdate = color.needsUpdate = true;
+}
+
+// Size and height of the section at rest, so that the whole envelope shows above the text at the bottom.
+const SECTION_REACH = 3.7;        // outermost point of the envelope, pore complexes included
+const TEXT_PIXELS = 84;           // height of the level name, scale and end message in index.html
+const EDGE_PIXELS = 8;
+function fitSection() {
+  const width = window.innerWidth || 1, height = window.innerHeight || 1;
+  const unitsPerPixel = (2 * 8 * VIEW_HALF) / height; // at z = 0, seen by the resting camera
+  const room = Math.min(height - TEXT_PIXELS - EDGE_PIXELS, width - 2 * EDGE_PIXELS);
+  return {
+    scale: clamp((room * unitsPerPixel) / (2 * SECTION_REACH), 0.1, 1),
+    y: ((TEXT_PIXELS - EDGE_PIXELS) / 2) * unitsPerPixel, // the middle of the space above the text
+  };
+}
+
+const nucleusLevel = {
+  clearColor: 0x23101f,
+
+  setup(root, scene) {
+    this.textures = [makeGradientTexture(['#2a1426', '#44223a', '#26111f'])];
+    scene.background = this.textures[0];
+
+    this.inside = new THREE.Group();
+    this.inside.add(...makeSection(), ...makeFarWall(), ...makeFibres(), makeClumps(), ...makeNucleolus());
+
+    // The nucleus seen from outside, shown only on the way in and out
+    this.parts = makeNucleusParts();
+    this.shell = makeShell(); // the envelope itself, reshaped as the pore opens
+    this.outside = new THREE.Group();
+    this.outside.add(this.shell, this.parts.inner, ...this.parts.lips, this.parts.chromatin,
+      this.parts.rings, this.parts.holes);
+    this.outside.visible = false;
+
+    // Where each pore is, so that those in the opening can be taken away
+    const matrix = new THREE.Matrix4();
+    this.pores = Array.from({ length: this.parts.rings.count }, (_, i) => {
+      this.parts.rings.getMatrixAt(i, matrix);
+      return { matrix: matrix.clone(), n: new THREE.Vector3().setFromMatrixPosition(matrix).normalize() };
+    });
+    this.poreCount = this.parts.rings.count;
+
+    const key = new THREE.DirectionalLight(0xffe2c4, 2.4);
+    key.position.set(4, 5, 6);
+    const fill = new THREE.DirectionalLight(0x9db8ff, 0.8);
+    fill.position.set(-6, -2, 3);
+    root.add(new THREE.AmbientLight(0xff6a6a, 0.8), key, fill, this.inside, this.outside);
+    this.time = 0;
+  },
+
+  update(delta) {
+    this.time += delta;
+    this.inside.rotation.z = 0.012 * Math.sin(this.time * 0.3);
+  },
+
+  // Coming in: the camera stays put and the nucleus comes to it, matching what Cell Interior shows.
+  // Once the envelope fills the screen, one pore widens and the inside appears through it.
+  incomingPose(progress) {
+    const { rings, holes, inner, lips, chromatin } = this.parts;
+    const covered = progress >= 0.64; // the envelope now hides everything behind it
+    this.outside.visible = progress < 0.995;
+    this.outside.position.z = 8 - nucleusCameraZ(progress);
+    this.inside.visible = covered;
+    const fit = fitSection();
+    const settle = THREE.MathUtils.smoothstep(progress, 0.68, 1);
+    this.inside.scale.setScalar(fit.scale * (0.8 + 0.2 * settle));
+    this.inside.position.y = fit.y * settle;
+    for (const part of [inner, chromatin, ...lips]) part.visible = !covered;
+
+    const opening = clamp((progress - 0.68) / 0.3, 0, 1);
+    // It starts at the size of the pore it replaces
+    const hole = opening > 0 ? 0.022 + 0.68 * opening ** 1.7 : 0;
+    openShell(this.shell, hole);
+    const gone = new THREE.Matrix4().makeScale(0, 0, 0);
+    this.pores.forEach((pore, i) => {
+      const taken = opening > 0 && pore.n.angleTo(SHELL_AXIS) < hole + 0.07;
+      rings.setMatrixAt(i, taken ? gone : pore.matrix);
+      holes.setMatrixAt(i, taken ? gone : pore.matrix);
+    });
+    rings.instanceMatrix.needsUpdate = holes.instanceMatrix.needsUpdate = true;
+    // Once covered, only the pores near the middle of the view are still on screen
+    rings.count = holes.count = covered ? 30 : this.poreCount;
+    return { scale: 1, cameraZ: 8 };
+  },
+
+  blendWeight: (progress) => THREE.MathUtils.smoothstep(progress, 0.4, 0.58),
+
+  // At rest. This is the last level, so there is no dive onwards.
+  outgoingPose() {
+    this.outside.visible = false;
+    this.inside.visible = true;
+    const fit = fitSection();
+    this.inside.scale.setScalar(fit.scale);
+    this.inside.position.y = fit.y;
+    return { scale: 1, cameraZ: 8 };
+  },
+
+  teardown(root) {
+    disposeLevel(root, this.textures);
+    this.textures = this.inside = this.outside = this.shell = this.parts = this.pores = null;
   },
 };
 
@@ -1573,7 +1886,7 @@ export const LEVELS = [
   defineLevel(cellInteriorLevel, {
     id: 'cell-interior', name: 'Cell Interior', scaleLabel: '~8 μm', child: 'nucleus',
   }),
-  defineLevel(placeholder({ background: 0x140c2a, color: 0x8a6ae0 }), {
+  defineLevel(nucleusLevel, {
     id: 'nucleus', name: 'Nucleus', scaleLabel: '~5 μm',
   }),
 

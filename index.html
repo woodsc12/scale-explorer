@@ -434,7 +434,9 @@ class UIOverlay {
     }
     // Dimmest at the midpoint, where the name swaps, but still readable if held there
     this.nameElement.style.opacity = 0.25 + 0.75 * Math.abs(progress - 0.5) * 2;
-    this.maxElement.style.opacity = zoom.hitLimit ? 0.85 : 0;
+    // Shown on arriving at the end of the path, and again on trying to go further
+    const atEnd = zoom.targetId === null && !zoom.levels.get(zoom.currentId).child;
+    this.maxElement.style.opacity = atEnd || zoom.hitLimit ? 0.85 : 0;
   }
 }
 
