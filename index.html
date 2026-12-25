@@ -352,8 +352,9 @@ class SceneManager {
     if (target && !(target.width > 0 && target.height > 0)) return;
     const { scene, root, camera, fogRange } = entry;
     root.scale.setScalar(pose.scale);
+    const [x, y, z] = pose.position ?? [0, 0, 0];
     const slide = focus ? -pose.scale * aim : 0;
-    root.position.set(slide * (focus?.position.x ?? 0), slide * (focus?.position.y ?? 0), 0);
+    root.position.set(x + slide * (focus?.position.x ?? 0), y + slide * (focus?.position.y ?? 0), z);
     const aspect = window.innerWidth / window.innerHeight;
     if (camera.aspect !== aspect) {
       camera.aspect = aspect;
@@ -369,13 +370,26 @@ class SceneManager {
     this.renderer.render(scene, camera);
   }
 
+  // Where the outline of a level's focus sphere appears at a given progress of zooming out of that level:
+  // radius and height above centre, both in half view heights.
+  focusOutline({ focusObject, camera }, progress) {
+    const pose = outgoingPose(progress);
+    const aim = THREE.MathUtils.smoothstep(progress, DEAD_ZONE, 0.5);
+    const distance = pose.cameraZ - pose.scale * focusObject.position.z;
+    const half = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+    return {
+      radius: Math.tan(Math.asin(Math.min(0.99, (pose.scale * focusObject.userData.radius) / distance))) / half,
+      y: (pose.scale * focusObject.position.y * (1 - aim)) / (distance * half),
+    };
+  }
+
   frame(currentId, targetId, progress, delta, zoomIntent) {
     const [lower, upper] = this.sync(currentId, targetId);
     for (const entry of this.active.values()) entry.update(delta);
 
     if (!upper) {
       this.stillTime = 0;
-      this.renderLevel(lower, outgoingPose(0), null);
+      this.renderLevel(lower, (lower.outgoingPose ?? outgoingPose)(0), null);
       return;
     }
     // Half size while moving (motion hides it); full size once input has stopped
@@ -386,9 +400,10 @@ class SceneManager {
       this.sizeTargets();
     }
     const aim = THREE.MathUtils.smoothstep(progress, DEAD_ZONE, 0.5);
-    this.renderLevel(lower, outgoingPose(progress), this.targetA, lower.focusObject, aim);
-    this.renderLevel(upper, incomingPose(progress), this.targetB);
-    this.blendMaterial.uniforms.mixFactor.value = incomingWeight(progress);
+    this.renderLevel(lower, (lower.outgoingPose ?? outgoingPose)(progress), this.targetA, lower.focusObject, aim);
+    const arriving = upper.incomingPose?.(progress, (p) => this.focusOutline(lower, p)) ?? incomingPose(progress);
+    this.renderLevel(upper, arriving, this.targetB);
+    this.blendMaterial.uniforms.mixFactor.value = (upper.blendWeight ?? incomingWeight)(progress);
     this.renderer.setRenderTarget(null);
     this.renderer.render(this.blendScene, this.blendCamera);
   }

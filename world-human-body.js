@@ -162,28 +162,34 @@ function makeRedCellGeometry(radius, steps = 16, segments = 24) {
   return new THREE.LatheGeometry(profile, segments).scale(radius, radius, radius);
 }
 
+// The white cell's shape and markings, shared by the vessel view and the close-up so they read as one cell.
+// Blotch centres are spread evenly over the sphere.
+const WHITE_SPOTS = Array.from({ length: 22 }, (_, i) => {
+  const y = 1 - (2 * i + 1) / 22, angle = i * 2.4;
+  return new THREE.Vector3(Math.cos(angle) * Math.sqrt(1 - y * y), y, Math.sin(angle) * Math.sqrt(1 - y * y));
+});
+// Faint round purple blotches, so that its turning can be seen. n is a unit direction from the centre.
+function whiteTint(n) {
+  let k = 0;
+  for (const spot of WHITE_SPOTS) k = Math.max(k, THREE.MathUtils.smoothstep(n.dot(spot), 0.93, 0.98));
+  return [1 - 0.3 * k, 1 - 0.45 * k, 1 - 0.25 * k];
+}
+// Lumpy outline: v is a point on a sphere of the vessel cell's radius.
+const whiteLumps = (v) => 1 + 0.04 * (Math.sin(v.x * 9) * Math.sin(v.y * 8 + 1) * Math.sin(v.z * 10 + 2)
+  + 0.5 * Math.sin(v.x * 17 + 3) * Math.sin(v.y * 19) * Math.sin(v.z * 15 + 1));
+let whiteRoll = 0; // how far the cell has rolled; kept here so both views agree, also after rebuilding
+
 function makeWhiteCellGeometry(radius) {
   // Seam turned away from the camera
   const geometry = new THREE.SphereGeometry(radius, 64, 48).rotateY(-Math.PI / 2);
   const position = geometry.attributes.position;
   const colors = new Float32Array(position.count * 3);
-  // Blotch centres, spread evenly over the sphere
-  const spots = Array.from({ length: 22 }, (_, i) => {
-    const y = 1 - (2 * i + 1) / 22, angle = i * 2.4;
-    return new THREE.Vector3(Math.cos(angle) * Math.sqrt(1 - y * y), y, Math.sin(angle) * Math.sqrt(1 - y * y));
-  });
   const v = new THREE.Vector3();
   for (let i = 0; i < position.count; i++) {
     v.fromBufferAttribute(position, i);
-    const bumps = Math.sin(v.x * 9) * Math.sin(v.y * 8 + 1) * Math.sin(v.z * 10 + 2)
-                + 0.5 * Math.sin(v.x * 17 + 3) * Math.sin(v.y * 19) * Math.sin(v.z * 15 + 1);
-    // Faint round blotches, so that its turning can be seen
-    let k = 0;
-    for (const spot of spots) {
-      k = Math.max(k, THREE.MathUtils.smoothstep(v.dot(spot) / v.length(), 0.93, 0.98));
-    }
-    colors.set([1 - 0.3 * k, 1 - 0.45 * k, 1 - 0.25 * k], i * 3);
-    v.multiplyScalar(1 + 0.04 * bumps);
+    const lumps = whiteLumps(v);
+    colors.set(whiteTint(v.clone().normalize()), i * 3);
+    v.multiplyScalar(lumps);
     position.setXYZ(i, v.x, v.y, v.z);
   }
   geometry.computeVertexNormals();
@@ -631,6 +637,7 @@ const bloodLevel = {
       new THREE.MeshPhysicalMaterial({ color: 0xeeeedd, vertexColors: true, roughness: 0.7 })
     );
     this.whiteCell.position.set(0, WHITE_Y, 0);
+    this.whiteCell.userData.radius = WHITE_RADIUS; // lets the zoom match the close-up's outline to it
 
     const key = new THREE.DirectionalLight(0xffe2c4, 2.4);
     key.position.set(4, 5, 6);
@@ -666,13 +673,301 @@ const bloodLevel = {
     this.flow(this.platelets, this.plateletData, delta);
     // The wall slides left and the white cell turns clockwise at the matching rate: rolling, no skidding
     this.wallMap.offset.y = (this.wallMap.offset.y - (WALL_SLIDE * delta) / WALL_TILE) % 1;
-    this.whiteCell.rotation.z -= (WALL_SLIDE * delta) / WHITE_RADIUS;
+    whiteRoll = (whiteRoll - (WALL_SLIDE * delta) / WHITE_RADIUS) % (Math.PI * 2);
+    this.whiteCell.rotation.z = whiteRoll;
   },
 
   teardown(root) {
     disposeLevel(root, this.textures);
     this.textures = this.wallMap = this.cells = this.cellData = this.platelets = this.plateletData = null;
     this.whiteCell = null;
+  },
+};
+
+// ─────────────────────── White blood cell surface ─────────────────
+// Modelled on scanning electron microscope images: folds, ruffles and finger-like microvilli. The colour
+// is artistic (those images are greyscale) and matches the white cell in the vessel.
+// The cell is 13 μm across and the view about 10 μm tall at the depth of its outline.
+const DOME_RADIUS = 4.85;         // drawing units for the cell's 6.5 μm radius
+const VIEW_HALF = Math.tan(THREE.MathUtils.degToRad(25)); // half the view height per unit of distance (50° camera)
+const DOME_OUTLINE = 1.3;         // outline radius in half view heights: 13 μm across a 10 μm view
+const DOME_CENTRE = -0.42;        // height of the cell's centre on screen at rest, in half view heights
+const DOME_DISTANCE = DOME_RADIUS / Math.sin(Math.atan(DOME_OUTLINE * VIEW_HALF)); // camera to centre
+const DOME_Y = DOME_CENTRE * DOME_DISTANCE * VIEW_HALF;
+const DOME_Z = 8 - DOME_DISTANCE; // the resting camera is at z = 8
+const DOME_FRONT = DOME_Z + Math.sqrt(DOME_RADIUS ** 2 - DOME_Y ** 2); // surface at the middle of the screen
+const DOME_CAP = THREE.MathUtils.degToRad(80); // only the side facing the camera is built
+const CAP_RINGS = 52, CAP_SEGMENTS = 112;
+const ZOOM_MATCH = 0.45;          // zoom progress up to which the outline tracks the vessel's white cell
+const FOLD_COUNT = 20;
+const RUFFLE_COUNT = 8;
+const VILLUS_COUNT = 300;         // 270 along the folds, the rest scattered
+const PROTEIN_COUNT = 100;
+const SPRITE_COUNT = 8;
+
+const seeded = (i, k) => hash(i, k, 997, 31); // the same surface every time it is rebuilt
+
+// Raised ridges, each a short arc over the sphere with a slight wiggle.
+function makeFolds() {
+  return Array.from({ length: FOLD_COUNT }, (_, i) => {
+    const z = 1 - ((i + 0.5) / FOLD_COUNT) * (1 - Math.cos(THREE.MathUtils.degToRad(66)));
+    const angle = i * 2.4;
+    const middle = new THREE.Vector3(Math.cos(angle) * Math.sqrt(1 - z * z), Math.sin(angle) * Math.sqrt(1 - z * z), z);
+    const tangent = new THREE.Vector3(1, 0, 0).applyAxisAngle(new THREE.Vector3(0, 0, 1), seeded(i, 1) * Math.PI);
+    tangent.addScaledVector(middle, -tangent.dot(middle)).normalize();
+    return {
+      middle, tangent,
+      side: new THREE.Vector3().crossVectors(middle, tangent),
+      half: 0.22 + 0.2 * seeded(i, 2),     // half length, radians
+      width: 0.04 + 0.02 * seeded(i, 3),
+      height: 0.24 + 0.18 * seeded(i, 4),
+      phase: seeded(i, 5) * Math.PI * 2,
+    };
+  });
+}
+
+const foldWiggle = (fold, along) => 0.035 * Math.sin(along * 14 + fold.phase);
+
+// Unit direction of a point on a fold, `across` radians to the side of its crest.
+function foldDirection(fold, along, across) {
+  const offset = across - foldWiggle(fold, along);
+  return fold.middle.clone().multiplyScalar(Math.cos(along)).addScaledVector(fold.tangent, Math.sin(along))
+    .multiplyScalar(Math.cos(offset)).addScaledVector(fold.side, Math.sin(offset));
+}
+
+// Distance from the cell's centre to its surface in unit direction n.
+function domeRadius(folds, n) {
+  let ridge = 0;
+  for (const fold of folds) {
+    const x = n.dot(fold.tangent), y = n.dot(fold.middle);
+    const along = Math.atan2(x, y);
+    if (Math.abs(along) >= fold.half) continue;
+    const across = Math.asin(clamp(n.dot(fold.side), -1, 1)) + foldWiggle(fold, along);
+    ridge = Math.max(ridge,
+      fold.height * Math.exp(-((across / fold.width) ** 2)) * (1 - (along / fold.half) ** 2));
+  }
+  return DOME_RADIUS * whiteLumps(n.clone().multiplyScalar(WHITE_RADIUS)) + ridge;
+}
+
+function makeIndexedGeometry(positions, colors, index) {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geometry.setIndex(index);
+  geometry.computeVertexNormals();
+  return geometry;
+}
+
+// The camera-facing cap of the cell, centred on the origin with its pole towards +z.
+function makeDomeGeometry(folds) {
+  const positions = [], colors = [], index = [];
+  const add = (polar, angle) => {
+    const n = new THREE.Vector3(Math.sin(polar) * Math.cos(angle), Math.sin(polar) * Math.sin(angle), Math.cos(polar));
+    const radius = domeRadius(folds, n);
+    // Crests a little lighter, so that the folds stand out
+    const crest = 0.97 + 0.16 * clamp((radius / whiteLumps(n.clone().multiplyScalar(WHITE_RADIUS)) - DOME_RADIUS) / 0.35, 0, 1);
+    colors.push(...whiteTint(n).map((c) => c * crest));
+    positions.push(...n.multiplyScalar(radius).toArray());
+  };
+  add(0, 0);
+  for (let ring = 1; ring <= CAP_RINGS; ring++) {
+    for (let i = 0; i < CAP_SEGMENTS; i++) add((ring / CAP_RINGS) * DOME_CAP, (i / CAP_SEGMENTS) * Math.PI * 2);
+  }
+  const at = (ring, i) => 1 + (ring - 1) * CAP_SEGMENTS + (i % CAP_SEGMENTS);
+  for (let i = 0; i < CAP_SEGMENTS; i++) index.push(0, at(1, i), at(1, i + 1));
+  for (let ring = 1; ring < CAP_RINGS; ring++) {
+    for (let i = 0; i < CAP_SEGMENTS; i++) {
+      index.push(at(ring, i), at(ring + 1, i), at(ring + 1, i + 1), at(ring, i), at(ring + 1, i + 1), at(ring, i + 1));
+    }
+  }
+  return makeIndexedGeometry(positions, colors, index);
+}
+
+// Thin curled sheets standing on some of the folds.
+function makeRuffleGeometry(folds) {
+  const ALONG = 16, UP = 5;
+  const positions = [], colors = [], index = [];
+  for (let r = 0; r < RUFFLE_COUNT; r++) {
+    const fold = folds[r * 2 + 1];
+    const height = 0.42 + 0.24 * seeded(r, 6);
+    const first = positions.length / 3;
+    for (let i = 0; i <= ALONG; i++) {
+      const t = (i / ALONG) * 2 - 1;
+      const n = foldDirection(fold, t * fold.half, 0);
+      const base = n.clone().multiplyScalar(domeRadius(folds, n) - 0.04);
+      const taper = Math.sqrt(1 - t * t) * (1 + 0.18 * Math.sin(t * 9 + fold.phase)); // uneven free edge
+      for (let j = 0; j <= UP; j++) {
+        const v = j / UP;
+        positions.push(...base.clone().addScaledVector(n, height * taper * v)
+          .addScaledVector(fold.side, 0.6 * height * taper * v * v).toArray());
+        colors.push(...whiteTint(n));
+      }
+    }
+    for (let i = 0; i < ALONG; i++) {
+      for (let j = 0; j < UP; j++) {
+        const a = first + i * (UP + 1) + j, b = a + UP + 1;
+        index.push(a, b, b + 1, a, b + 1, a + 1);
+      }
+    }
+  }
+  return makeIndexedGeometry(positions, colors, index);
+}
+
+// Places one instanced shape on the surface for each entry: { n, axis, radius, length }.
+function makeSurfaceBumps(folds, geometry, material, entries) {
+  const mesh = new THREE.InstancedMesh(geometry, material, entries.length);
+  const dummy = new THREE.Object3D();
+  const up = new THREE.Vector3(0, 1, 0);
+  const color = new THREE.Color();
+  entries.forEach(({ n, axis, radius, length }, i) => {
+    dummy.position.copy(n).multiplyScalar(domeRadius(folds, n) - 0.035); // sunk a little, so none floats
+    dummy.quaternion.setFromUnitVectors(up, axis);
+    dummy.scale.set(radius, length, radius);
+    dummy.updateMatrix();
+    mesh.setMatrixAt(i, dummy.matrix);
+    mesh.setColorAt(i, color.setRGB(...whiteTint(n)));
+  });
+  return mesh;
+}
+
+const scatteredDirection = (i, k) => {
+  const z = 1 - seeded(i, k) * (1 - Math.cos(THREE.MathUtils.degToRad(66)));
+  const angle = seeded(i, k + 1) * Math.PI * 2;
+  return new THREE.Vector3(Math.cos(angle) * Math.sqrt(1 - z * z), Math.sin(angle) * Math.sqrt(1 - z * z), z);
+};
+
+// Microvilli: rounded fingers, mostly clustered along the folds, with varied height and tilt.
+// Drawn close to real size (about 0.1 μm thick and 0.3 μm long), slightly thicker so they show.
+function makeMicrovilli(folds, material) {
+  const profile = [[1, 0], [0.92, 0.72], [0.62, 0.94], [0, 1]].map(([x, y]) => new THREE.Vector2(x, y));
+  const entries = Array.from({ length: VILLUS_COUNT }, (_, i) => {
+    let n;
+    if (i < VILLUS_COUNT * 0.9) {
+      const fold = folds[i % folds.length];
+      const spread = seeded(i, 8) + seeded(i, 9) - 1; // bunched towards the crest
+      n = foldDirection(fold, (seeded(i, 7) * 2 - 1) * fold.half, spread * fold.width * 1.4);
+    } else n = scatteredDirection(i, 10);
+    const lean = new THREE.Vector3(seeded(i, 12) - 0.5, seeded(i, 13) - 0.5, seeded(i, 14) - 0.5);
+    const axis = n.clone().addScaledVector(lean, 1.1).normalize();
+    return { n, axis, radius: 0.045 + 0.02 * seeded(i, 15), length: 0.14 + 0.26 * seeded(i, 16) };
+  });
+  return makeSurfaceBumps(folds, new THREE.LatheGeometry(profile, 5), material, entries);
+}
+
+// Membrane proteins. NOT TO SCALE: real ones are about 10 nm, roughly a tenth of the size drawn here.
+function makeProteins(folds) {
+  const entries = Array.from({ length: PROTEIN_COUNT }, (_, i) => {
+    const n = scatteredDirection(i, 20);
+    const radius = 0.03 + 0.012 * seeded(i, 22);
+    return { n, axis: n, radius, length: radius * 1.6 };
+  });
+  return makeSurfaceBumps(folds, new THREE.IcosahedronGeometry(1, 0),
+    new THREE.MeshStandardMaterial({ color: 0xe6c9d8, roughness: 0.6 }), entries);
+}
+
+// Out-of-focus red cells far behind: a soft disc with a paler middle, in the vessel's reds.
+function makeBlurredCellTexture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 128;
+  const context = canvas.getContext('2d');
+  const gradient = context.createRadialGradient(64, 64, 0, 64, 64, 64);
+  gradient.addColorStop(0, 'rgba(128, 18, 22, 0.8)');
+  gradient.addColorStop(0.55, 'rgba(184, 32, 34, 0.85)');
+  gradient.addColorStop(0.75, 'rgba(160, 24, 30, 0.6)');
+  gradient.addColorStop(1, 'rgba(120, 12, 20, 0)');
+  context.fillStyle = gradient;
+  context.fillRect(0, 0, 128, 128);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
+const wbcSurfaceLevel = {
+  clearColor: 0x2b0306,
+
+  setup(root, scene) {
+    this.textures = [makeBackgroundTexture(), makeBlurredCellTexture()];
+    scene.background = this.textures[0];
+
+    const folds = makeFolds();
+    const skin = () => new THREE.MeshPhysicalMaterial({ color: 0xeeeedd, vertexColors: true, roughness: 0.7 });
+    const ruffleMaterial = skin();
+    ruffleMaterial.side = THREE.DoubleSide;
+    ruffleMaterial.emissive.setHex(0x4a2c38); // thin sheets let light through: their far side is not dark
+    this.cell = new THREE.Group();
+    this.cell.position.set(0, DOME_Y, DOME_Z);
+    this.cell.add(
+      new THREE.Mesh(makeDomeGeometry(folds), skin()),
+      new THREE.Mesh(makeRuffleGeometry(folds), ruffleMaterial),
+      makeMicrovilli(folds, new THREE.MeshPhysicalMaterial({ color: 0xeeeedd, roughness: 0.7 })),
+      makeProteins(folds),
+    );
+
+    this.cells = new THREE.InstancedMesh(
+      new THREE.PlaneGeometry(1, 1),
+      new THREE.MeshBasicMaterial({ map: this.textures[1], transparent: true, opacity: 0.75, depthWrite: false }),
+      SPRITE_COUNT
+    );
+    this.cells.frustumCulled = false; // they drift
+    this.cellData = [
+      [-13, 5.5, -11, 5.2], [-10.5, -3, -9, 4.4], [-15, -6, -12, 5], [-7, 7, -13, 4.6],
+      [8, 6, -10, 4.8], [13, 1, -12, 5.4], [10.5, -5, -9, 4.2], [16, 6.5, -13, 5],
+    ].map(([x, y, z, size], i) => ({
+      x, y, z, size, speed: 0.25 + 0.3 * seeded(i, 30), squash: 0.55 + 0.45 * seeded(i, 31), turn: seeded(i, 32) * 3,
+    }));
+
+    const key = new THREE.DirectionalLight(0xffe2c4, 2.4);
+    key.position.set(4, 5, 6);
+    const fill = new THREE.DirectionalLight(0x9db8ff, 0.8);
+    fill.position.set(-6, -2, 3);
+    root.add(new THREE.AmbientLight(0xff6a6a, 0.8), key, fill, this.cells, this.cell);
+
+    this.focusObject = new THREE.Object3D(); // the surface at the middle of the screen: the dive goes here
+    this.focusObject.position.set(0, 0, DOME_FRONT);
+
+    this.dummy = new THREE.Object3D();
+    this.time = 0;
+    this.update(0);
+  },
+
+  update(delta) {
+    this.time += delta;
+    // Turned as far as the vessel's cell has rolled, plus a very slight rocking
+    this.cell.rotation.set(0.015 * Math.sin(this.time * 0.4), 0.02 * Math.sin(this.time * 0.31), whiteRoll);
+    this.cellData.forEach((cell, i) => {
+      cell.x += cell.speed * delta;
+      if (cell.x > 20) cell.x -= 40;
+      this.dummy.position.set(cell.x, cell.y, cell.z);
+      this.dummy.rotation.set(0, 0, cell.turn);
+      this.dummy.scale.set(cell.size, cell.size * cell.squash, 1);
+      this.dummy.updateMatrix();
+      this.cells.setMatrixAt(i, this.dummy.matrix);
+    });
+    this.cells.instanceMatrix.needsUpdate = true;
+  },
+
+  // Zooming in from the vessel: up to ZOOM_MATCH the dome's outline sits exactly on the white cell's,
+  // then it settles into its resting place. `outline(p)` gives that cell's outline at progress p.
+  incomingPose(progress, outline) {
+    const matched = outline(Math.min(progress, ZOOM_MATCH));
+    const t = clamp((progress - ZOOM_MATCH) / (1 - ZOOM_MATCH), 0, 1);
+    const radius = matched.radius * (DOME_OUTLINE / matched.radius) ** (1 - (1 - t) ** 2);
+    const y = THREE.MathUtils.lerp(matched.y, DOME_CENTRE, THREE.MathUtils.smoothstep(t, 0, 1));
+    const scale = Math.sin(Math.atan(radius * VIEW_HALF)) / Math.sin(Math.atan(DOME_OUTLINE * VIEW_HALF));
+    // Scale about the cell's centre, then move that centre to height y on screen
+    const position = [0, y * DOME_DISTANCE * VIEW_HALF - scale * DOME_Y, (1 - scale) * DOME_Z];
+    return { scale, cameraZ: 8, position };
+  },
+
+  // Short cross-fade, finished just after the outlines part, so a second outline is never clearly seen.
+  blendWeight: (progress) => THREE.MathUtils.smoothstep(progress, ZOOM_MATCH - 0.13, ZOOM_MATCH + 0.05),
+
+  // Zooming on into the cell: the camera closes in on the dome's surface and stops short of it.
+  outgoingPose: (progress) => ({ scale: 1, cameraZ: DOME_FRONT + (8 - DOME_FRONT) * Math.pow(0.28, progress) }),
+
+  teardown(root) {
+    disposeLevel(root, this.textures);
+    this.textures = this.cell = this.cells = this.cellData = null;
   },
 };
 
@@ -943,6 +1238,10 @@ function defineLevel(behaviour, { id, name, scaleLabel, child = null }) {
         camera: new THREE.PerspectiveCamera(50, 1, 0.1, 100),
         clearColor: behaviour.clearColor,
         focusObject: instance.focusObject ?? null,
+        // Optional: a level may set its own camera path or cross-fade (see SceneManager)
+        incomingPose: instance.incomingPose?.bind(instance),
+        outgoingPose: instance.outgoingPose?.bind(instance),
+        blendWeight: instance.blendWeight?.bind(instance),
         update: (delta) => instance.update(delta),
         dispose: () => instance.teardown(root),
       };
@@ -964,7 +1263,7 @@ export const LEVELS = [
   defineLevel(bloodLevel, {
     id: 'vessel', name: 'Blood Vessel', scaleLabel: '~50 μm', child: 'wbc-surface',
   }),
-  defineLevel(placeholder({ background: 0x2a1c22, color: 0xeeeedd }), {
+  defineLevel(wbcSurfaceLevel, {
     id: 'wbc-surface', name: 'White Blood Cell Surface', scaleLabel: '~10 μm', child: 'cell-interior',
   }),
   defineLevel(placeholder({
