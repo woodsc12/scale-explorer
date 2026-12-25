@@ -643,7 +643,12 @@ function animate(time) {
   previousTime = time;
   const delta = Math.min(rawDelta, MAX_DELTA);
 
-  const { zoomIntent, active = zoomIntent !== 0 } = input.read(delta);
+  input.adapter.atBranch = zoom.canChoose; // the hands adapter only listens for pointing then
+  const { zoomIntent, pointDirection, active = zoomIntent !== 0 } = input.read(delta);
+  if (pointDirection) { // left picks the leftmost path, right the rightmost
+    const { children } = zoom.levels.get(zoom.currentId);
+    zoom.select(children[pointDirection < 0 ? 0 : children.length - 1]);
+  }
   zoom.consume(zoomIntent, delta, active);
   sceneManager.frame(zoom.currentId, zoom.targetId, zoom.transitionProgress, delta, zoomIntent);
   branches.update(sceneManager.active.get(zoom.currentId), zoom.levels);
