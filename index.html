@@ -417,6 +417,10 @@ const input = new InputRouter(new ScrollAdapter());
 const zoom = new ZoomController(LEVELS);
 const sceneManager = new SceneManager(LEVELS);
 const ui = new UIOverlay();
+// Test mode (?perf=1): measures frame and detection times. Without it, perf is null and nothing changes.
+const perf = new URLSearchParams(location.search).get('perf') === '1'
+  ? new (await import('./perf.js')).PerfTest(sceneManager.renderer)
+  : null;
 
 // ──────────────────────────── Input switching ─────────────────────
 // hands-adapter.js is loaded on first use, so scroll mode never depends on it.
@@ -447,7 +451,9 @@ async function enableHands() {
     });
     await adapter.init();
     input.use(adapter);
-    hands = { adapter, status: new module.HandsStatus(), gate: new module.FpsGate(adapter, baseline) };
+    perf?.attach(adapter);
+    const gated = perf ? perf.dryRun() : adapter; // in test mode the FPS gate only logs
+    hands = { adapter, status: new module.HandsStatus(), gate: new module.FpsGate(gated, baseline) };
     toggle.textContent = '🖱 Use Scroll';
   } catch (error) {
     adapter?.destroy();
@@ -491,7 +497,8 @@ function monitorInput(rawDelta) {
   if (!hands) return;
   hands.status.update(hands.adapter.getStatus());
   if (hands.gate.update(rawDelta) === 'give-up') {
-    disableHands('Hand tracking too slow on this device. Switching to scroll.');
+    if (perf) perf.gateNote('would switch to scroll');
+    else disableHands('Hand tracking too slow on this device. Switching to scroll.');
   }
 }
 
@@ -507,6 +514,7 @@ function animate(time) {
   sceneManager.frame(zoom.currentId, zoom.targetId, zoom.transitionProgress, delta, zoomIntent);
   ui.update(zoom, rawDelta);
   monitorInput(rawDelta);
+  perf?.frame(rawDelta, zoom, hands !== null);
 }
 requestAnimationFrame(animate);
 // After the first frame, so the page shows at once

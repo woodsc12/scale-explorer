@@ -108,9 +108,11 @@ export class HandsAdapter {
     });
     try {
       this.landmarker = await create('GPU');
+      this.delegate = 'GPU';
     } catch (error) {
       console.log('Hand tracking: GPU delegate unavailable, using CPU.', error);
       this.landmarker = await create('CPU');
+      this.delegate = 'CPU';
     }
   }
 
