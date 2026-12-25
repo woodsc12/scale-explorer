@@ -359,6 +359,183 @@ function makeSkinDetails(textures) {
   return [pores, hairs];
 }
 
+// ───────────────────────── Target skin cell ──────────────────────
+// The way into the skin: one flat surface cell beside the middle of the view. It is invisible at rest, fades
+// in as the zoom starts, fills the screen, and then opens onto the Epidermis. Surface cells are dead and
+// have no nucleus. NOT TO SCALE: several times larger than a real one, about 0.03 mm.
+const TARGET = { x: 0.35, y: -0.25 };
+const TARGET_RADIUS = 0.09;
+const CELL_GROWTH = 150;          // magnification at which the cell is past the corners of the screen
+const CELL_FULL = 0.55;           // zoom progress at which that is reached
+const CELL_SEGMENTS = 168;
+const CELL_BANDS = [[0, 0.55], [0.03, 0.7], [0.08, 0.9], [0.25, 1], [0.6, 1], [1, 1]]; // [from hole to edge, shade]
+const CELL_CORNERS = [1.05, 0.93, 1.1, 0.95, 1.02, 0.9, 1.08]
+  .map((radius, i, all) => {
+    const angle = ((i + 0.25 * Math.sin(i * 5)) / all.length) * Math.PI * 2;
+    return new THREE.Vector2(Math.cos(angle) * radius, Math.sin(angle) * radius);
+  });
+const CELL_REACH = 1.12;          // half the width of the cell's texture, in cell radii
+
+const cellScale = (progress) => Math.pow(CELL_GROWTH, Math.min(progress / CELL_FULL, 1));
+
+// Distance from the middle of the cell to its straight-sided edge, in the given direction.
+function cellEdge(angle) {
+  const x = Math.cos(angle), y = Math.sin(angle);
+  for (let i = 0; i < CELL_CORNERS.length; i++) {
+    const a = CELL_CORNERS[i], b = CELL_CORNERS[(i + 1) % CELL_CORNERS.length];
+    const ex = b.x - a.x, ey = b.y - a.y;
+    const cross = x * ey - y * ex;
+    const along = (a.x * y - a.y * x) / cross; // where the ray meets this side, 0–1
+    const distance = (a.x * ey - a.y * ex) / cross;
+    if (along >= 0 && along <= 1 && distance > 0) return distance;
+  }
+  return 1;
+}
+
+let cellCanvas = null;            // drawn once, then reused
+function makeCellTexture() {
+  if (!cellCanvas) {
+    const size = 512, half = size / 2, unit = half / CELL_REACH;
+    cellCanvas = document.createElement('canvas');
+    cellCanvas.width = cellCanvas.height = size;
+    const context = cellCanvas.getContext('2d');
+    context.fillStyle = '#c6836b'; // the lit skin around the middle of the view
+    context.fillRect(0, 0, size, size);
+    for (let i = 0; i < 90; i++) { // soft mottling
+      const x = hash(i, 1, 997, 80) * size, y = hash(i, 2, 997, 80) * size, r = 14 + hash(i, 3, 997, 80) * 46;
+      const tone = hash(i, 4, 997, 80) > 0.5 ? '232, 166, 140' : '166, 96, 80';
+      const blot = context.createRadialGradient(x, y, 0, x, y, r);
+      blot.addColorStop(0, `rgba(${tone}, 0.42)`);
+      blot.addColorStop(1, `rgba(${tone}, 0)`);
+      context.fillStyle = blot;
+      context.fillRect(x - r, y - r, 2 * r, 2 * r);
+    }
+    context.lineCap = 'round';
+    context.filter = 'blur(1px)';
+    for (let i = 0; i < 46; i++) { // fine folds in the flattened cell
+      const x = hash(i, 5, 997, 80) * size, y = hash(i, 6, 997, 80) * size;
+      const angle = 0.5 + hash(i, 7, 997, 80) * 0.9, length = 18 + hash(i, 8, 997, 80) * 60;
+      const dx = Math.cos(angle) * length, dy = Math.sin(angle) * length;
+      context.lineWidth = 1.5 + hash(i, 9, 997, 80) * 2.5;
+      context.strokeStyle = i % 2 ? 'rgba(146, 78, 64, 0.32)' : 'rgba(240, 184, 158, 0.36)';
+      context.beginPath();
+      context.moveTo(x, y);
+      context.quadraticCurveTo(x + dx / 2 - dy * 0.2, y + dy / 2 + dx * 0.2, x + dx, y + dy);
+      context.stroke();
+    }
+    for (let i = 0; i < 260; i++) { // keratin grain
+      context.fillStyle = i % 3 ? 'rgba(140, 72, 60, 0.3)' : 'rgba(242, 190, 164, 0.4)';
+      context.beginPath();
+      context.arc(hash(i, 10, 997, 80) * size, hash(i, 11, 997, 80) * size,
+        1 + hash(i, 12, 997, 80) * 2.4, 0, Math.PI * 2);
+      context.fill();
+    }
+    const outline = (shrink) => {
+      context.beginPath();
+      CELL_CORNERS.forEach((corner, i) => context[i ? 'lineTo' : 'moveTo'](
+        half + corner.x * unit * shrink, half - corner.y * unit * shrink));
+      context.closePath();
+    };
+    context.lineJoin = 'round';
+    context.lineWidth = 10;
+    context.strokeStyle = 'rgba(238, 178, 152, 0.7)'; // raised border
+    outline(0.95);
+    context.stroke();
+    context.lineWidth = 7;
+    context.strokeStyle = 'rgba(122, 62, 50, 0.75)'; // groove between this cell and its neighbours
+    outline(1);
+    context.stroke();
+  }
+  const texture = new THREE.CanvasTexture(cellCanvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = 4;
+  return texture;
+}
+
+// The grooves between the surrounding cells: lines only, so the skin below still shows.
+function makeNeighbourTexture() {
+  const size = 512, half = size / 2, unit = size / 10; // the decal is ten cell radii across
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const context = canvas.getContext('2d');
+  context.lineCap = 'round';
+  context.filter = 'blur(0.7px)';
+  const corner = (ring, i) => {
+    const count = CELL_CORNERS.length;
+    const base = CELL_CORNERS[i % count];
+    const reach = [1, 2.3, 3.6][ring] * (ring ? 0.88 + 0.24 * hash(i % count, ring, 997, 81) : 1);
+    const turn = ring * 0.21;
+    return [half + (base.x * Math.cos(turn) - base.y * Math.sin(turn)) * reach * unit,
+      half - (base.x * Math.sin(turn) + base.y * Math.cos(turn)) * reach * unit];
+  };
+  const line = (from, to, alpha) => {
+    context.strokeStyle = `rgba(122, 62, 50, ${alpha})`;
+    context.beginPath();
+    context.moveTo(...from);
+    context.lineTo(...to);
+    context.stroke();
+  };
+  context.lineWidth = 2;
+  for (let i = 0; i < CELL_CORNERS.length; i++) {
+    line(corner(0, i), corner(1, i), 0.55);
+    line(corner(1, i), corner(1, i + 1), 0.45);
+    line(corner(1, i), corner(2, i), 0.3);
+    line(corner(2, i), corner(2, i + 1), 0.15);
+  }
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
+// A flat cell of radius 1 with an opening in the middle. Unlit and painted over everything, so that both
+// levels draw exactly the same picture.
+function makeTargetCell(textures) {
+  const map = makeCellTexture();
+  textures.push(map);
+  const count = (CELL_SEGMENTS + 1) * CELL_BANDS.length;
+  const index = [];
+  for (let i = 0; i < CELL_SEGMENTS; i++) {
+    for (let j = 0; j < CELL_BANDS.length - 1; j++) {
+      const a = i * CELL_BANDS.length + j, b = a + CELL_BANDS.length;
+      index.push(a, a + 1, b + 1, a, b + 1, b);
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  for (const [name, width] of [['position', 3], ['uv', 2], ['color', 3]]) {
+    geometry.setAttribute(name, new THREE.BufferAttribute(new Float32Array(count * width), width));
+  }
+  geometry.setIndex(index);
+  const mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
+    map, vertexColors: true, side: THREE.DoubleSide, transparent: true, depthTest: false, depthWrite: false,
+  }));
+  mesh.frustumCulled = false; // it is reshaped as it opens
+  openCell(mesh, 0);
+  return mesh;
+}
+
+function openCell(mesh, hole) {
+  if (mesh.userData.hole === hole) return;
+  mesh.userData.hole = hole;
+  const { position, uv, color } = mesh.geometry.attributes;
+  const rim = Math.min(1, hole / 0.05); // no rim until there is an opening
+  for (let i = 0; i <= CELL_SEGMENTS; i++) {
+    const angle = (i / CELL_SEGMENTS) * Math.PI * 2;
+    const edge = cellEdge(angle);
+    const ragged = 1 + 0.09 * Math.sin(angle * 3 + 1) + 0.05 * Math.sin(angle * 7); // not a perfect circle
+    const inner = Math.min(hole * ragged, edge);
+    CELL_BANDS.forEach(([out, shade], j) => {
+      const radius = inner + (edge - inner) * out;
+      const x = Math.cos(angle) * radius, y = Math.sin(angle) * radius;
+      const k = i * CELL_BANDS.length + j;
+      position.setXYZ(k, x, y, 0);
+      uv.setXY(k, x / (2 * CELL_REACH) + 0.5, y / (2 * CELL_REACH) + 0.5);
+      const tone = 1 + (shade - 1) * rim;
+      color.setXYZ(k, tone, tone, tone);
+    });
+  }
+  position.needsUpdate = uv.needsUpdate = color.needsUpdate = true;
+}
+
 // ───────────────────────────── Levels ─────────────────────────────
 const skinLevel = {
   id: 'skin',
@@ -385,7 +562,7 @@ const skinLevel = {
     });
   },
 
-  setup(root) {
+  setup(root, scene) {
     this.textures = [];
     this.overlay = null;
     this.needsDetail = !skinReady;
@@ -408,7 +585,33 @@ const skinLevel = {
     key.position.set(3, 4, 5);
     const lights = [new THREE.AmbientLight(0xffe0d4, 0.9), key, warm];
 
-    root.add(surface, ...makeSkinDetails(this.textures), ...lights);
+    scene.add(...lights); // outside the group that the zoom magnifies, so the lighting stays put
+    const neighbourMap = makeNeighbourTexture();
+    this.textures.push(neighbourMap);
+    this.neighbours = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), new THREE.MeshBasicMaterial({
+      map: neighbourMap, transparent: true, depthTest: false, depthWrite: false,
+    }));
+    this.target = makeTargetCell(this.textures);
+    [this.neighbours, this.target].forEach((mesh, i) => {
+      mesh.position.set(TARGET.x, TARGET.y, SKIN_Z);
+      mesh.scale.setScalar(TARGET_RADIUS);
+      mesh.renderOrder = 1 + i;
+      mesh.visible = false;
+    });
+    root.add(surface, ...makeSkinDetails(this.textures), this.neighbours, this.target);
+  },
+
+  // Zooming in: one cell fades into view, moves to the middle and grows until it fills the screen.
+  outgoingPose(progress) {
+    const shown = THREE.MathUtils.smoothstep(progress, 0.02, 0.3);
+    for (const mesh of [this.neighbours, this.target]) {
+      mesh.visible = shown > 0;
+      mesh.material.opacity = shown;
+    }
+    const scale = cellScale(progress);
+    const left = 1 - THREE.MathUtils.smoothstep(progress, 0, 0.3); // share of its offset from the middle
+    const position = [TARGET.x * (left - scale), TARGET.y * (left - scale), SKIN_Z * (1 - scale)];
+    return { scale, cameraZ: 8, position };
   },
 
   // Once the textures exist, fade a detailed copy in over the placeholder, then swap it in.
@@ -439,7 +642,7 @@ const skinLevel = {
 
   teardown(root) {
     disposeLevel(root, this.textures);
-    this.textures = this.surface = this.overlay = null;
+    this.textures = this.surface = this.overlay = this.neighbours = this.target = null;
   },
 };
 
@@ -1680,12 +1883,33 @@ const epidermisLevel = {
     this.focusObject = new THREE.Object3D(); // lower edge of the basal layer, where the dermis begins
     this.focusObject.position.set(0, -2.15, 0);
 
+    this.passage = makeTargetCell(this.textures); // the cell from the Skin level, not yet opened
+    this.passage.position.z = SKIN_Z;
+    this.passage.renderOrder = 10;
+    scene.add(this.passage); // not in the group that the zoom scales
+
     this.dummy = dummy;
     this.time = 0;
     this.update(0);
   },
 
+  // Coming in: the cell takes over the screen, then opens in the middle and we pass through.
+  incomingPose(progress) {
+    const size = TARGET_RADIUS * cellScale(progress);
+    const halfHeight = VIEW_HALF_HEIGHT; // of the view, at the depth of the cell
+    const corner = halfHeight * Math.hypot(1, window.innerWidth / window.innerHeight);
+    const opening = clamp((progress - 0.62) / 0.33, 0, 1);
+    this.passage.visible = opening < 1;
+    this.passage.scale.setScalar(size);
+    openCell(this.passage, (1.15 * corner * opening ** 1.6) / size);
+    return { scale: 0.75 + 0.25 * THREE.MathUtils.smoothstep(progress, 0.6, 1), cameraZ: 8 };
+  },
+
+  // Fades in while the cell is filling the screen, drawn the same size in both levels.
+  blendWeight: (progress) => THREE.MathUtils.smoothstep(progress, CELL_FULL - 0.09, CELL_FULL + 0.04),
+
   update(delta) {
+    this.passage.visible = false; // only incomingPose, which runs after this, shows it
     this.time += delta;
     this.dummy.scale.setScalar(1);
     this.flakeData.forEach((flake, i) => {
@@ -1701,7 +1925,9 @@ const epidermisLevel = {
 
   teardown(root) {
     disposeLevel(root, this.textures);
-    this.textures = this.flakes = this.flakeData = null;
+    this.passage.geometry.dispose(); // it sits outside root
+    this.passage.material.dispose();
+    this.textures = this.flakes = this.flakeData = this.passage = null;
   },
 };
 
