@@ -167,29 +167,34 @@ class ZoomController {
     this.quietTime = 0;
     this.decay = null;
 
-    const step = zoomIntent * ZOOM_SPEED * dt;
+    let step = zoomIntent * ZOOM_SPEED * dt;
     if (step < 0) this.hitLimit = false;
-    if (this.transitionProgress === 0) {
-      if (step > 0) {
-        const { child } = this.levels.get(this.currentId);
-        if (!child) {
-          this.hitLimit = true;
-          return;
+    // Whatever a step has left after reaching a level carries on into the next, so no travel is lost
+    while (step !== 0) {
+      if (this.transitionProgress === 0) {
+        if (step > 0) {
+          const { child } = this.levels.get(this.currentId);
+          if (!child) {
+            this.hitLimit = true;
+            return;
+          }
+          this.targetId = child;
+        } else {
+          const parent = this.parentOf.get(this.currentId);
+          if (!parent) return;
+          this.targetId = this.currentId;
+          this.currentId = parent;
+          this.transitionProgress = 1;
         }
-        this.targetId = child;
-      } else if (step < 0) {
-        const parent = this.parentOf.get(this.currentId);
-        if (!parent) return;
-        this.targetId = this.currentId;
-        this.currentId = parent;
-        this.transitionProgress = 1;
       }
-    }
-    this.state = step > 0 ? 'ZOOMING_IN' : 'ZOOMING_OUT';
-    this.transitionProgress = clamp(this.transitionProgress + step, 0, 1);
+      this.state = step > 0 ? 'ZOOMING_IN' : 'ZOOMING_OUT';
+      const wanted = this.transitionProgress + step;
+      this.transitionProgress = clamp(wanted, 0, 1);
+      step = wanted - this.transitionProgress;
 
-    if (this.transitionProgress >= 1 - 1e-6) this.finish(1);
-    else if (this.transitionProgress <= 1e-6) this.finish(0);
+      if (this.transitionProgress >= 1 - 1e-6) this.finish(1);
+      else if (this.transitionProgress <= 1e-6) this.finish(0);
+    }
   }
 
   // Dead zone: a leftover near either end eases back once input has stopped.

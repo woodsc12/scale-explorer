@@ -6,6 +6,15 @@ const VISION_BASE = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.1
 const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
 const DETECT_HZ = 30;
+
+// ── Tune this ──
+const ZOOM_TRAVEL_INCHES = 12;                // hand movement toward or away from the camera for the whole trip
+const TRIP_LEVELS = 6;                        // skin → nucleus
+// Distance is estimated as CAMERA_FOCAL × real palm size ÷ palm size in the image. The focal length is in
+// frame widths and assumes a 60° horizontal field of view; a wider or narrower webcam scales the travel.
+const CAMERA_FOCAL = 0.5 / Math.tan((60 / 2) * Math.PI / 180);
+const PALM_BONES_METRES = 0.32;               // the four PALM_BONES of an adult hand added up, if MediaPipe gives none
+
 const WRIST = 0;
 const FINGERTIPS = [4, 8, 12, 16, 20];
 const FINGER_CHAIN = [WRIST, 9, 10, 11, 12];  // hand length, unchanged by curling the fingers
@@ -14,24 +23,28 @@ const PALM_POINTS = [WRIST, 5, 9, 17];        // their mean is where the palm is
 const HAND_JUMP = 0.15;                       // palm movement between detections (frame widths) too big to be one hand
 const FIST_CLOSE = 0.55;                      // mean fingertip reach ÷ hand length
 const FIST_OPEN = 0.65;                       // higher than close, so it cannot flicker
-const LEVEL_DEPTH = 0.35;                     // change in ln(apparent size) worth one level
 const ZOOM_SPEED = 2.5;                       // ZoomController's progress per second at intent 1
+const DRAIN_SECONDS = 0.05;                   // time constant for handing a movement over to the controller
 const DEPTH_ALPHA = 0.25;                     // per 30 Hz detection
 const AVERAGE_FRAMES = 3;
-const STILL_TOLERANCE = 0.012;                // raw depth change that counts as movement
-const STILL_FRAMES = 10;                      // window of detections checked for movement
+// A still hand: estimated distance stays inside a band that widens with distance, as the noise does.
+const BAND_MIN_INCHES = 0.3;
+const BAND_FRACTION = 0.035;                  // of the distance
+const SETTLE_SECONDS = 0.3;                   // this long with almost no change ends a movement
 const STALE_AFTER = 0.5;                      // seconds without a camera frame → stop zooming
 const HINT_SECONDS = 10;
 
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 const mean = (values) => values.reduce((a, b) => a + b, 0) / values.length;
 
-// How close a hand is, as ln(palm size in the image ÷ palm size in metres). Both are measured in the
-// image plane, so tilting or turning the hand shrinks them together and does not read as movement.
-function apparentDepth(points, world, aspect) {
+// Estimated distance from the camera to the palm, in inches. Both palm sizes are measured in the image
+// plane, so tilting or turning the hand shrinks them together and does not read as movement. Distance,
+// unlike size, changes by the same amount for each inch moved, near or far.
+function palmDistance(points, world, aspect) {
   const size = (list, scaleY) => PALM_BONES.reduce(
     (sum, [a, b]) => sum + Math.hypot(list[b].x - list[a].x, (list[b].y - list[a].y) * scaleY), 0);
-  return Math.log(size(points, aspect) / (world ? size(world, 1) : 1));
+  const metres = world ? size(world, 1) : PALM_BONES_METRES;
+  return (CAMERA_FOCAL * metres / size(points, aspect)) / 0.0254;
 }
 
 // Mean fingertip distance from the wrist, relative to the length of the hand.
@@ -54,15 +67,19 @@ export class HandsAdapter {
     this.lastVideoTime = -1;
     this.handCount = 0;
     this.fist = false;
+    this.pending = 0;                         // levels of zoom moved by the hand, not yet handed over
+    this.zoomIntent = 0;
     this.reset();
   }
 
   // Forget the movement baseline, so that tracking resumes from wherever the hand is now.
+  // Movement already measured (pending) is still delivered.
   reset() {
     this.history = [];
-    this.depth = null;
-    this.recent = [];                         // last raw depths, for the stillness check
-    this.zoomIntent = 0;
+    this.depth = null;                        // smoothed distance, inches
+    this.anchor = null;                       // distance the zoom has accounted for
+    this.moving = false;
+    this.recent = [];                         // {time, depth} over the last SETTLE_SECONDS
     this.palm = null;
   }
 
@@ -97,7 +114,7 @@ export class HandsAdapter {
     }
   }
 
-  read() {
+  read(delta) {
     const now = performance.now();
     // 2 ms of slack so a 60 Hz loop hits every other frame rather than every third
     if (this.landmarker && this.video.readyState >= 2 && this.video.videoWidth > 0
@@ -109,10 +126,20 @@ export class HandsAdapter {
       this.processResult(this.landmarker.detectForVideo(this.video, now), now, aspect);
     }
     if (now - this.lastResult > STALE_AFTER * 1000) this.reset(); // frozen camera
-    return { zoomIntent: this.zoomIntent };
+    return { zoomIntent: this.drain(delta) };
   }
 
-  // Pure logic from here: a detection result in, zoomIntent out.
+  // Hands the measured movement to the controller smoothly. The total is the same at any frame rate.
+  drain(delta) {
+    if (!(delta > 0)) return 0;
+    const share = 1 - Math.exp(-delta / DRAIN_SECONDS);
+    const step = Math.abs(this.pending) < 0.002 ? this.pending : this.pending * share;
+    this.pending -= step;
+    this.zoomIntent = step / (ZOOM_SPEED * delta); // above 1 when the hand moves fast: no speed cap
+    return this.zoomIntent;
+  }
+
+  // Pure logic from here: a detection result in, pending zoom out.
   processResult(result, now, aspect = 0.75) {
     const dt = this.lastResult === -Infinity ? 0 : Math.min((now - this.lastResult) / 1000, 0.2);
     this.lastResult = now;
@@ -130,11 +157,11 @@ export class HandsAdapter {
       y: mean(PALM_POINTS.map((i) => points[i].y)) * aspect,
     };
     if (this.palm && Math.hypot(palm.x - this.palm.x, palm.y - this.palm.y) > HAND_JUMP) this.reset();
-    this.processZoom(points, result.worldLandmarks?.[0], dt, aspect);
+    this.processZoom(points, result.worldLandmarks?.[0], now, dt, aspect);
     this.palm = palm;
   }
 
-  processZoom(points, world, dt, aspect) {
+  processZoom(points, world, now, dt, aspect) {
     // World landmarks are true 3D, so a tilted hand is not mistaken for a fist
     const ratio = world ? openness(world, 1) : openness(points, aspect);
     this.fist = ratio < (this.fist ? FIST_OPEN : FIST_CLOSE);
@@ -143,31 +170,35 @@ export class HandsAdapter {
       return;
     }
 
-    this.history.push(apparentDepth(points, world, aspect));
+    this.history.push(palmDistance(points, world, aspect));
     if (this.history.length > AVERAGE_FRAMES) this.history.shift();
     const raw = mean(this.history);
 
-    const previous = this.depth;
     const alpha = 1 - Math.pow(1 - DEPTH_ALPHA, dt * DETECT_HZ);
-    this.depth = previous === null ? raw : previous + alpha * (raw - previous);
+    this.depth = this.depth === null ? raw : this.depth + alpha * (raw - this.depth);
+    if (this.anchor === null) this.anchor = this.depth;
 
-    // Newer half against older half: averaging keeps landmark jitter from looking like movement
-    this.recent.push(raw);
-    if (this.recent.length > STILL_FRAMES) this.recent.shift();
-    const half = STILL_FRAMES / 2;
-    const handMoving = this.recent.length === STILL_FRAMES
-      && Math.abs(mean(this.recent.slice(half)) - mean(this.recent.slice(0, half))) > STILL_TOLERANCE;
+    this.recent.push({ time: now, depth: this.depth });
+    while (now - this.recent[0].time > SETTLE_SECONDS * 1000) this.recent.shift();
 
-    // Speed of approach, expressed as the intent that covers the same ground. Closer = zoom in.
-    this.zoomIntent = handMoving && previous !== null && dt > 0
-      ? clamp((this.depth - previous) / LEVEL_DEPTH / dt / ZOOM_SPEED, -1, 1) : 0;
+    const band = Math.max(BAND_MIN_INCHES, BAND_FRACTION * this.depth);
+    if (!this.moving) {
+      if (Math.abs(this.depth - this.anchor) <= band) return; // still
+      this.moving = true;                     // the whole distance counts, including the band
+    } else if (now - this.recent[0].time >= SETTLE_SECONDS * 800
+        && Math.abs(this.depth - this.recent[0].depth) < band / 4) {
+      this.moving = false;
+    }
+    // Closer = zoom in
+    this.pending += (this.anchor - this.depth) / (ZOOM_TRAVEL_INCHES / TRIP_LEVELS);
+    this.anchor = this.depth;
   }
 
   getStatus() {
     return {
       hands: this.handCount,
       fist: this.fist,
-      level: this.zoomIntent,                 // -1 to +1, for the indicator bar
+      level: clamp(this.zoomIntent, -1, 1),   // for the indicator bar
     };
   }
 
@@ -187,6 +218,7 @@ export class HandsAdapter {
     }
     this.landmarker?.close();
     this.stream = this.video = this.landmarker = null;
+    this.pending = this.zoomIntent = 0;
     this.reset();
   }
 }
