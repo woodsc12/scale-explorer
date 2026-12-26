@@ -74,6 +74,162 @@ function addRimLight(material, color, power = 1.75, strength = 0.25) {
   });
 }
 
+// ───────────────────────── Surface detail ─────────────────────────
+// Fine texture worked out in the shader from noise: no images, geometry or draw calls. It tilts the shading
+// normal and varies the roughness. Artistic, NOT TO SCALE: the grain is sized to be seen, not measured.
+// Each kind sets `grad`, the slope of an imagined height field, and `shade`, its change in roughness.
+const DETAIL_FIELDS = {
+  // Skin: round pits with a fine grain between them
+  pores: `
+    vec4 a = detailNoise(q), b = detailNoise(q * 2.7 + 11.0);
+    float t = clamp((a.x - 0.25) / 0.4, 0.0, 1.0);
+    grad = -15.0 * t * (1.0 - t) * 0.25 * a.yzw + 0.3 * b.yzw;
+    shade = t * t * (3.0 - 2.0 * t);`,
+  // Epidermis: a mosaic of polygonal cells with shallow grooves between them, across q.xy
+  mosaic: `
+    vec2 i = floor(q.xy), f = fract(q.xy), near = vec2(8.0), next = vec2(8.0), seed = vec2(0.0);
+    for (int y = -1; y <= 1; y++) {
+      for (int x = -1; x <= 1; x++) {
+        vec2 cell = i + vec2(x, y);
+        vec2 at = vec2(x, y) + 0.15 + 0.7 * vec2(detailHash(vec3(cell, 1.0)), detailHash(vec3(cell, 2.0))) - f;
+        if (dot(at, at) < dot(near, near)) { next = near; near = at; seed = cell; }
+        else if (dot(at, at) < dot(next, next)) next = at;
+      }
+    }
+    float t = clamp((length(next) - length(near)) / 0.2, 0.0, 1.0);
+    grad = vec3(6.0 * t * (1.0 - t) * (normalize(near) - normalize(next)), 0.0);
+    shade = mix(1.0, 1.2 * detailHash(vec3(seed, 3.0)) - 0.6, t * t * (3.0 - 2.0 * t));`,
+  // Dermis: strands, once the domain is stretched along the fibre
+  strands: `
+    vec4 a = detailNoise(q), b = detailNoise(q * 2.1 + 5.0);
+    grad = a.yzw + 0.6 * b.yzw;
+    shade = a.x;`,
+  // Vessel lining: gentle swells
+  waves: `
+    vec4 a = detailNoise(q), b = detailNoise(q * 2.3 + 3.0);
+    grad = a.yzw + 0.4 * b.yzw;
+    shade = a.x;`,
+  // White cell membrane: irregular crests and folds
+  membrane: `
+    vec4 a = detailNoise(q + 0.5 * detailNoise(q * 0.5 + 9.0).x), b = detailNoise(q * 2.6 + 4.0);
+    float s = sqrt(a.x * a.x + 0.02);
+    grad = -2.0 * (1.0 - s) * (a.x / s) * a.yzw + 0.3 * b.yzw;
+    shade = 0.5 - s;`,
+  // Chromatin: dense irregular granules
+  granules: `
+    vec4 a = detailNoise(q), b = detailNoise(q * 2.3 + 7.0);
+    grad = a.yzw + 0.8 * b.yzw;
+    shade = a.x + 0.5 * b.x;`,
+  // Cytoplasm: soft, gel-like patches of shine
+  gel: `
+    grad = vec3(0.0);
+    shade = detailNoise(q).x + 0.5 * detailNoise(q * 2.2 + 13.0).x;`,
+};
+
+// Where the noise is looked up. It is fixed to the object, so the detail moves and turns with it.
+const DETAIL_SPACES = {
+  local: `vec3 at = position;
+    #ifdef USE_INSTANCING
+      at += float(gl_InstanceID) * 7.31; // so that no two copies match
+    #endif`,
+  placed: `vec3 at = (instanceMatrix * vec4(position, 1.0)).xyz;`, // instanced meshes that never move
+  sphere: `vec3 at = normalize(position);`, // the same on any sphere-like mesh, whatever its size or triangles
+};
+
+// `scale` is noise cells per unit, `bump` the strength of the tilt and `rough` of the roughness change.
+// `shift` slides the pattern along x.
+function addDetail(material, kind, { space = 'local', scale, bump = 0, rough = 0 }) {
+  const stretch = new THREE.Vector3().fromArray(Array.isArray(scale) ? scale : [scale, scale, scale]);
+  const shift = { value: 0 };
+  const uniforms = {
+    detailStretch: { value: stretch },
+    detailShift: shift,
+    detailBump: { value: bump },
+    detailRough: { value: rough },
+  };
+  material.userData.detailShift = shift;
+  return chainShader(material, `detail-${kind}-${space}`, (shader) => {
+    const vertex = ['#include <common>', '#include <begin_vertex>'];
+    const fragment = ['#include <common>', '#include <roughnessmap_fragment>', '#include <normal_fragment_maps>'];
+    if (!vertex.every((anchor) => shader.vertexShader.includes(anchor))
+      || !fragment.every((anchor) => shader.fragmentShader.includes(anchor))) {
+      console.warn('Surface detail skipped: the shader is not the expected three.js r158 one', material.type);
+      return;
+    }
+    Object.assign(shader.uniforms, uniforms);
+    const after = (text, anchor, code) => text.replace(anchor, `${anchor}\n${code}`); // the include stays
+
+    shader.vertexShader = after(shader.vertexShader, vertex[0], `
+      uniform vec3 detailStretch;
+      uniform float detailShift;
+      varying vec3 vDetailAt;
+      varying mat3 vDetailFrame;`);
+    shader.vertexShader = after(shader.vertexShader, vertex[1], `
+      {
+        ${DETAIL_SPACES[space]}
+        vDetailAt = (at + vec3(detailShift, 0.0, 0.0)) * detailStretch;
+        mat3 frame = mat3(modelViewMatrix);
+        #ifdef USE_INSTANCING
+          ${space === 'placed' ? '' : 'frame = frame * mat3(instanceMatrix);'}
+        #endif
+        // Directions only: how much the zoom magnifies the object must not change the slopes
+        vDetailFrame = mat3(normalize(frame[0]), normalize(frame[1]), normalize(frame[2]));
+      }`);
+
+    shader.fragmentShader = after(shader.fragmentShader, fragment[0], `
+      uniform vec3 detailStretch;
+      uniform float detailBump, detailRough;
+      varying vec3 vDetailAt;
+      varying mat3 vDetailFrame;
+
+      float detailHash(vec3 p) {
+        p = 17.0 * fract(p * 0.3183099 + vec3(0.1, 0.2, 0.3));
+        return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+      }
+      // Value noise from -1 to 1 in x, with its exact slope in yzw
+      vec4 detailNoise(vec3 x) {
+        vec3 i = floor(x), f = fract(x);
+        vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+        vec3 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+        float a = detailHash(i), b = detailHash(i + vec3(1, 0, 0));
+        float c = detailHash(i + vec3(0, 1, 0)), d = detailHash(i + vec3(1, 1, 0));
+        float e = detailHash(i + vec3(0, 0, 1)), g = detailHash(i + vec3(1, 0, 1));
+        float h = detailHash(i + vec3(0, 1, 1)), k = detailHash(i + vec3(1, 1, 1));
+        float k1 = b - a, k2 = c - a, k3 = e - a, k4 = a - b - c + d;
+        float k5 = a - c - e + h, k6 = a - b - e + g, k7 = -a + b + c - d + e - g - h + k;
+        float value = a + k1 * u.x + k2 * u.y + k3 * u.z + k4 * u.x * u.y + k5 * u.y * u.z
+          + k6 * u.z * u.x + k7 * u.x * u.y * u.z;
+        vec3 slope = du * vec3(k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z,
+          k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x, k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y);
+        return vec4(2.0 * value - 1.0, 2.0 * slope);
+      }
+      void detailField(vec3 q, out vec3 grad, out float shade) {${DETAIL_FIELDS[kind]}
+      }`);
+    shader.fragmentShader = after(shader.fragmentShader, fragment[1], `
+      vec3 detailGrad;
+      float detailShade;
+      detailField(vDetailAt, detailGrad, detailShade);
+      // Fades out where the grain is too fine for the pixels, which would otherwise sparkle
+      vec3 detailWidth = fwidth(vDetailAt);
+      float detailFade = clamp(1.5 - 2.0 * max(detailWidth.x, max(detailWidth.y, detailWidth.z)), 0.0, 1.0);
+      roughnessFactor = clamp(roughnessFactor + detailRough * detailShade * detailFade, 0.05, 1.0);`);
+    shader.fragmentShader = after(shader.fragmentShader, fragment[2], `
+      {
+        float widest = max(detailStretch.x, max(detailStretch.y, detailStretch.z));
+        vec3 slope = vDetailFrame * (detailGrad * detailStretch / widest) * detailBump * detailFade;
+        slope -= normal * dot(slope, normal); // only the part lying along the surface
+        normal = normalize(normal - slope);
+      }`);
+  });
+}
+
+// Shared by both views of each object, so that nothing changes texture during a cross-fade
+const addMembraneDetail = (material, space = 'sphere', scale = 14) =>
+  addDetail(material, 'membrane', { space, scale, bump: 0.3, rough: 0.12 });
+const addChromatinDetail = (material, radius) =>
+  addDetail(material, 'granules', { space: 'sphere', scale: radius * 12, bump: 0.3, rough: 0.12 });
+const addGelDetail = (material) => addDetail(material, 'gel', { scale: 5, rough: 0.35 });
+
 // ──────────────────────── Procedural textures ─────────────────────
 // Canvases are built once, in short slices so the page stays responsive, then cached.
 // Each level entry makes (and later disposes) its own textures from them.
@@ -592,6 +748,9 @@ function openCell(mesh, hole) {
 }
 
 // ───────────────────────────── Levels ─────────────────────────────
+// Both the placeholder and the detailed skin get the same pores, so the fade between them does not move them
+const addSkinDetail = (material) => addDetail(material, 'pores', { scale: 13, bump: 0.22, rough: 0.12 });
+
 const skinLevel = {
   id: 'skin',
   name: 'Skin Surface',
@@ -605,7 +764,7 @@ const skinLevel = {
     const emissiveMap = makeTexture('skin-glow', 3, 2);
     emissiveMap.colorSpace = THREE.SRGBColorSpace;
     this.textures.push(map, bumpMap, emissiveMap);
-    return addRimLight(new THREE.MeshPhysicalMaterial({
+    return addSkinDetail(addRimLight(new THREE.MeshPhysicalMaterial({
       color: 0xffffff, // the map carries the skin tones
       map,
       bumpMap,
@@ -614,7 +773,7 @@ const skinLevel = {
       emissive: 0xffffff,
       emissiveMap,
       emissiveIntensity: 0.16,
-    }), RIM.skin);
+    }), RIM.skin));
   },
 
   setup(root, scene) {
@@ -623,12 +782,12 @@ const skinLevel = {
     this.needsDetail = !skinReady;
     const surface = new THREE.Mesh(
       makeSkinGeometry(),
-      skinReady ? this.makeDetailMaterial() : addRimLight(new THREE.MeshPhysicalMaterial({
+      skinReady ? this.makeDetailMaterial() : addSkinDetail(addRimLight(new THREE.MeshPhysicalMaterial({
         color: 0xdfa58f, // average of the two skin tones
         roughness: 0.8,
         emissive: 0xb0401f,
         emissiveIntensity: 0.16,
-      }), RIM.skin)
+      }), RIM.skin))
     );
     this.surface = surface;
     surface.position.z = SKIN_Z;
@@ -815,9 +974,9 @@ function makeVesselWall(textures) {
     THREE.MathUtils.degToRad(80), THREE.MathUtils.degToRad(200))
     .rotateZ(Math.PI / 2)
     .translate(0, VESSEL_AXIS_Y, 0);
-  const material = addRimLight(new THREE.MeshStandardMaterial({
-    map, bumpMap: map, bumpScale: 0.04, roughness: 0.75, side: THREE.BackSide,
-  }), RIM.blood);
+  const material = addDetail(addRimLight(new THREE.MeshStandardMaterial({
+    map, bumpMap: map, bumpScale: 0.04, roughness: 0.6, side: THREE.BackSide,
+  }), RIM.blood), 'waves', { scale: [0.8, 1.8, 1.8], bump: 0.2, rough: 0.1 }); // stretched along the flow
   return new THREE.Mesh(geometry, material);
 }
 
@@ -862,6 +1021,7 @@ const bloodLevel = {
 
     const wall = makeVesselWall(this.textures);
     this.wallMap = wall.material.map;
+    this.wallShift = wall.material.userData.detailShift;
 
     const lanes = makeLanes();
     this.cells = new THREE.InstancedMesh(
@@ -892,7 +1052,8 @@ const bloodLevel = {
 
     this.whiteCell = new THREE.Mesh(
       makeWhiteCellGeometry(WHITE_RADIUS),
-      addRimLight(new THREE.MeshPhysicalMaterial({ color: 0xeeeedd, vertexColors: true, roughness: 0.7 }), RIM.whiteCell)
+      addMembraneDetail(addRimLight(
+        new THREE.MeshPhysicalMaterial({ color: 0xeeeedd, vertexColors: true, roughness: 0.7 }), RIM.whiteCell))
     );
     this.whiteCell.position.set(0, WHITE_Y, 0);
     this.whiteCell.userData.radius = WHITE_RADIUS; // lets the zoom match the close-up's outline to it
@@ -951,6 +1112,7 @@ const bloodLevel = {
     this.flow(this.platelets, this.plateletData, delta);
     // The wall slides left and the white cell turns clockwise at the matching rate: rolling, no skidding
     this.wallMap.offset.y = (this.wallMap.offset.y - (WALL_SLIDE * delta) / WALL_TILE) % 1;
+    this.wallShift.value += WALL_SLIDE * delta; // the waves travel with the painted cells
     whiteRoll = (whiteRoll - (WALL_SLIDE * delta) / WHITE_RADIUS) % (Math.PI * 2);
     this.whiteCell.rotation.z = whiteRoll;
   },
@@ -1170,8 +1332,8 @@ const wbcSurfaceLevel = {
     scene.background = this.textures[0];
 
     const folds = makeFolds();
-    const skin = () => addRimLight(
-      new THREE.MeshPhysicalMaterial({ color: 0xeeeedd, vertexColors: true, roughness: 0.7 }), RIM.whiteCell);
+    const skin = () => addMembraneDetail(addRimLight(
+      new THREE.MeshPhysicalMaterial({ color: 0xeeeedd, vertexColors: true, roughness: 0.7 }), RIM.whiteCell));
     const ruffleMaterial = skin();
     ruffleMaterial.side = THREE.DoubleSide;
     ruffleMaterial.emissive.setHex(0x4a2c38); // thin sheets let light through: their far side is not dark
@@ -1298,7 +1460,8 @@ function makeChromatin() {
     color.toArray(colors, i * 3);
   }
   geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  return new THREE.Mesh(geometry, addRimLight(solid(0xffffff, { vertexColors: true }), RIM.nucleus));
+  return new THREE.Mesh(geometry,
+    addChromatinDetail(addRimLight(solid(0xffffff, { vertexColors: true }), RIM.nucleus), 2.04));
 }
 
 // Nuclear pores: small rings with a dark centre, drawn a little under twice their real 0.12 μm.
@@ -1370,9 +1533,9 @@ function makeMitochondria() {
   const closed = makeBeanShell(14, 0, Math.PI * 2);
   const open = makeBeanShell(8, Math.PI / 2, Math.PI); // the back half
   const cristae = makeCristae();
-  const outer = addRimLight(solid(0xd07838), RIM.organelle);
-  const inside = addRimLight(solid(0x8a3c20, { side: THREE.DoubleSide }), RIM.organelle);
-  const fold = addRimLight(solid(0xf6b070), RIM.organelle);
+  const outer = addGelDetail(addRimLight(solid(0xd07838), RIM.organelle));
+  const inside = addGelDetail(addRimLight(solid(0x8a3c20, { side: THREE.DoubleSide }), RIM.organelle));
+  const fold = addGelDetail(addRimLight(solid(0xf6b070), RIM.organelle));
   return MITOCHONDRIA.map(([x, y, z, turn, cut]) => {
     const group = new THREE.Group();
     if (cut) group.add(new THREE.Mesh(open, inside), new THREE.Mesh(cristae, fold));
@@ -1427,7 +1590,7 @@ function makeEndoplasmicReticulum() {
     }
   });
   return new THREE.Mesh(makeIndexedGeometry(positions, colors, index),
-    addRimLight(solid(0xb85878, { side: THREE.DoubleSide, emissive: 0x2a0c18 }), RIM.organelle));
+    addGelDetail(addRimLight(solid(0xb85878, { side: THREE.DoubleSide, emissive: 0x2a0c18 }), RIM.organelle)));
 }
 
 // Ribosomes on the ER. NOT TO SCALE: drawn about three times their real 0.025 μm.
@@ -1467,9 +1630,9 @@ function makeEntryMembrane() {
   geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
   geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
   geometry.setIndex(index);
-  const mesh = new THREE.Mesh(geometry, addRimLight(new THREE.MeshPhysicalMaterial({
+  const mesh = new THREE.Mesh(geometry, addMembraneDetail(addRimLight(new THREE.MeshPhysicalMaterial({
     color: 0xeeeedd, vertexColors: true, roughness: 0.7, side: THREE.DoubleSide,
-  }), RIM.whiteCell));
+  }), RIM.whiteCell), 'local', 3));
   mesh.position.z = ENTRY_Z;
   mesh.frustumCulled = false; // it is reshaped as it opens
   return mesh;
@@ -1503,7 +1666,7 @@ function makeNucleusParts() {
   const [rings, holes] = makePores();
   return {
     inner: new THREE.Mesh(makeOpenSphere(NUCLEUS_INNER, 40, 24),
-      addRimLight(solid(0x5c409a, { side: THREE.DoubleSide }), RIM.nucleus)),
+      addChromatinDetail(addRimLight(solid(0x5c409a, { side: THREE.DoubleSide }), RIM.nucleus), NUCLEUS_INNER)),
     lips: [makeWindowLip(NUCLEUS_RADIUS, lip), makeWindowLip(NUCLEUS_INNER, lip)],
     chromatin: makeChromatin(), rings, holes,
   };
@@ -1531,7 +1694,7 @@ const cellInteriorLevel = {
     root.add(
       new THREE.AmbientLight(0xff6a6a, 0.8), key, fill,
       new THREE.Mesh(makeOpenSphere(NUCLEUS_RADIUS, 56, 32),
-        addRimLight(solid(0x7c5cb8, { side: THREE.DoubleSide }), RIM.nucleus)),
+        addChromatinDetail(addRimLight(solid(0x7c5cb8, { side: THREE.DoubleSide }), RIM.nucleus), NUCLEUS_RADIUS)),
       nucleus.inner, ...nucleus.lips, nucleus.chromatin, nucleus.rings, nucleus.holes,
       makeEndoplasmicReticulum(), makeRibosomes(), ...this.mitochondria,
       // The edge of the cell, just in view at the sides
@@ -1620,7 +1783,7 @@ function makeSection() {
 function makeFarWall() {
   const wall = new THREE.Mesh(
     new THREE.SphereGeometry(SECTION_OUTER, 48, 24, 0, Math.PI * 2, 0, Math.PI / 2).rotateX(-Math.PI / 2),
-    addRimLight(solid(0x4a2f78, { side: THREE.BackSide }), RIM.nucleus));
+    addChromatinDetail(addRimLight(solid(0x4a2f78, { side: THREE.BackSide }), RIM.nucleus), SECTION_OUTER));
   const rings = new THREE.InstancedMesh(new THREE.TorusGeometry(0.09, 0.035, 4, 8),
     addRimLight(solid(0x8d6fc4), RIM.nucleus), WALL_PORES);
   const holes = new THREE.InstancedMesh(new THREE.CircleGeometry(0.065, 8),
@@ -1676,7 +1839,8 @@ function makeClumps() {
   for (let i = 0; i < position.count; i++) { // smooth shading: soft clumps, not faceted stones
     normal.setXYZ(i, position.getX(i), position.getY(i), position.getZ(i));
   }
-  const mesh = new THREE.InstancedMesh(geometry, addRimLight(solid(0x4b2a7c), RIM.nucleus), CLUMP_COUNT);
+  const mesh = new THREE.InstancedMesh(geometry, addDetail(addRimLight(solid(0x4b2a7c), RIM.nucleus),
+    'granules', { space: 'placed', scale: 14, bump: 0.35, rough: 0.12 }), CLUMP_COUNT);
   const dummy = new THREE.Object3D();
   for (let i = 0; i < CLUMP_COUNT; i++) {
     const angle = (i / CLUMP_COUNT) * Math.PI * 2 + (seeded(i, 90) - 0.5) * 0.1;
@@ -1705,7 +1869,8 @@ function makeNucleolus() {
     n.multiplyScalar(lumps(n));
     position.setXYZ(i, n.x, n.y, n.z);
   }
-  const body = new THREE.Mesh(geometry, addRimLight(solid(0x5a1e8c, { emissive: 0x1c0630 }), RIM.nucleus));
+  const body = new THREE.Mesh(geometry, addDetail(addRimLight(solid(0x5a1e8c, { emissive: 0x1c0630 }), RIM.nucleus),
+    'granules', { scale: 12, bump: 0.35, rough: 0.12 }));
   body.position.copy(NUCLEOLUS);
   const granules = new THREE.InstancedMesh(new THREE.OctahedronGeometry(0.055, 0),
     addRimLight(solid(0x9a58c8), RIM.nucleus), GRANULE_COUNT);
@@ -1743,7 +1908,8 @@ function makeShell() {
   }
   geometry.setIndex(index);
   const mesh = new THREE.Mesh(geometry,
-    addRimLight(solid(0x7c5cb8, { vertexColors: true, side: THREE.DoubleSide }), RIM.nucleus));
+    addChromatinDetail(
+      addRimLight(solid(0x7c5cb8, { vertexColors: true, side: THREE.DoubleSide }), RIM.nucleus), NUCLEUS_RADIUS));
   mesh.frustumCulled = false; // it is reshaped as the pore opens
   return mesh;
 }
@@ -2007,7 +2173,8 @@ const epidermisLevel = {
 
     const body = new THREE.InstancedMesh(
       new THREE.SphereGeometry(1, 16, 10),
-      addRimLight(new THREE.MeshStandardMaterial({ roughness: 0.65 }), RIM.epidermis),
+      addDetail(addRimLight(new THREE.MeshStandardMaterial({ roughness: 0.65 }), RIM.epidermis),
+        'mosaic', { space: 'placed', scale: 6, bump: 0.2, rough: 0.25 }),
       cells.length
     );
     const nuclei = new THREE.InstancedMesh(
@@ -2262,7 +2429,8 @@ const dermisLevel = {
     }
     this.collagen = new THREE.InstancedMesh(
       new THREE.TubeGeometry(new THREE.CatmullRomCurve3(fibre), 96, 0.11, 6),
-      addRimLight(new THREE.MeshStandardMaterial({ color: 0xeaddc0, roughness: 0.75 }), RIM.dermis),
+      addDetail(addRimLight(new THREE.MeshStandardMaterial({ color: 0xeaddc0, roughness: 0.75 }), RIM.dermis),
+        'strands', { scale: [1.2, 18, 18], bump: 0.45, rough: 0.12 }), // long along the fibre, fine across it
       COLLAGEN_COUNT
     );
     // Two crossing families, spread evenly up the view and kept behind the capillary and nerve
