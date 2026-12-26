@@ -1806,6 +1806,85 @@ function makeGradientTexture(colors) {
   return texture;
 }
 
+// ─────────────────────── Basement membrane ───────────────────────
+// The thin sheet under the basal cells, and the way from the Epidermis into the Dermis. It is hidden at
+// rest, fades in as the zoom starts, fills the screen and opens. NOT TO SCALE: a real one is about 0.1 μm
+// thick, far too thin to see here.
+const MEMBRANE_SPOT = { x: -0.15, y: -2.3 }; // under the gap between two basal cells
+const MEMBRANE_HALF = 0.05;                  // half its thickness
+const MEMBRANE_GROWTH = 100;                 // magnification at which it is past the top and bottom of the screen
+const MEMBRANE_FULL = 0.55;                  // zoom progress at which that is reached
+
+const membraneScale = (progress) => Math.pow(MEMBRANE_GROWTH, Math.min(progress / MEMBRANE_FULL, 1));
+
+// Drawn by a shader rather than a texture, so it stays sharp at any magnification. Unlit and painted over
+// everything, so that both levels draw exactly the same picture. `hole` is a radius in the mesh's own units.
+function makeBasementMembrane() {
+  const material = new THREE.ShaderMaterial({
+    uniforms: {
+      opacity: { value: 0 },
+      hole: { value: 0 },
+      base: { value: new THREE.Color(0xa45a66) },
+      light: { value: new THREE.Color(0xdca29c) },
+      dark: { value: new THREE.Color(0x66303e) },
+      thickness: { value: MEMBRANE_HALF },
+    },
+    vertexShader: /* glsl */`
+      varying vec2 p;
+      void main() {
+        p = position.xy;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: /* glsl */`
+      uniform float opacity, hole, thickness;
+      uniform vec3 base, light, dark;
+      varying vec2 p;
+
+      float random(vec2 cell) { return fract(sin(dot(cell, vec2(127.1, 311.7))) * 43758.5453); }
+      float noise(vec2 q) {
+        vec2 i = floor(q), f = fract(q);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(random(i), random(i + vec2(1, 0)), f.x),
+                   mix(random(i + vec2(0, 1)), random(i + vec2(1, 1)), f.x), f.y);
+      }
+      // A net of fine fibres, faded out where it would be too small to draw cleanly
+      float fibres(vec2 q, float detail) {
+        float ridge = 1.0 - abs(2.0 * noise(q) - 1.0);
+        return (smoothstep(0.7, 0.98, ridge) - 0.25) * clamp(1.5 - detail * 3.0, 0.0, 1.0);
+      }
+
+      void main() {
+        float wave = 0.02 * sin(p.x * 2.3) + 0.008 * (sin(p.x * 11.0 + 1.0) - sin(1.0));
+        float across = (p.y - wave) / thickness;          // -1 to 1 across the sheet
+        float soft = fwidth(across);
+        float inside = 1.0 - smoothstep(1.0 - soft, 1.0 + soft, abs(across));
+
+        float angle = atan(p.y, p.x);
+        float ragged = 1.0 + 0.09 * sin(angle * 3.0 + 1.0) + 0.05 * sin(angle * 7.0);
+        float radius = hole * ragged;
+        float edge = max(length(fwidth(p)), 1e-6);
+        float opened = hole > 0.0 ? smoothstep(radius - edge, radius + edge, length(p)) : 1.0;
+
+        float detail = length(fwidth(p));
+        float coarse = fibres(p * 55.0, detail * 55.0) + fibres(p.yx * 63.0 + 19.0, detail * 63.0);
+        float fine = fibres(p * 170.0 + 7.0, detail * 170.0) + fibres(p.yx * 190.0 + 3.0, detail * 190.0);
+        float mottle = noise(p * 26.0) - 0.5;
+        vec3 color = mix(base, light, clamp(coarse * 0.55 + fine * 0.3, 0.0, 1.0));
+        color = mix(color, dark, clamp(-mottle * 0.8 - coarse * 0.35, 0.0, 1.0));
+        color = mix(color, dark, smoothstep(0.65, 1.0, abs(across)) * 0.55);  // denser faces
+        if (hole > 0.0) color = mix(color, dark, 1.0 - smoothstep(radius, radius * 1.3 + edge, length(p)));
+
+        gl_FragColor = vec4(color, opacity * inside * opened);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthTest: false, depthWrite: false,
+  });
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(30, 4 * MEMBRANE_HALF), material);
+  mesh.renderOrder = 10;
+  mesh.frustumCulled = false;
+  return mesh;
+}
+
 // ───────────────────────────── Epidermis ──────────────────────────
 // Side view of the layers: flat dead cells on top, plump living basal cells at the bottom.
 // rx/ry are cell half-width and half-height; only living cells have a nucleus.
@@ -1855,6 +1934,18 @@ const epidermisLevel = {
       body.setMatrixAt(i, dummy.matrix);
       body.setColorAt(i, color.setHex(row.color).offsetHSL(0, 0, randSpread(0.05)));
     });
+    // The basal cells beside the way down are seen very close, so they get a much rounder copy
+    const close = cells.map((cell, i) => i).filter((i) => cells[i].row === EPIDERMIS_ROWS.at(-1)
+      && Math.abs(cells[i].x - MEMBRANE_SPOT.x) < 1.5);
+    const rounded = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 48, 28), body.material, close.length);
+    const matrix = new THREE.Matrix4(), hidden = new THREE.Matrix4().makeScale(0, 0, 0);
+    close.forEach((i, k) => {
+      body.getMatrixAt(i, matrix);
+      rounded.setMatrixAt(k, matrix);
+      body.getColorAt(i, color);
+      rounded.setColorAt(k, color);
+      body.setMatrixAt(i, hidden);
+    });
     living.forEach(({ row, x, y }, i) => {
       const radius = Math.min(row.rx, row.ry) * 0.42;
       dummy.position.set(x, y, 0.42);
@@ -1878,10 +1969,10 @@ const epidermisLevel = {
     key.position.set(2, 3, 5);
     const back = new THREE.DirectionalLight(0xff8a3c, 2.4); // warm light from below and behind
     back.position.set(0, -5, -1);
-    root.add(new THREE.AmbientLight(0xffe0d6, 0.75), key, back, body, nuclei, this.flakes);
+    root.add(new THREE.AmbientLight(0xffe0d6, 0.75), key, back, body, rounded, nuclei, this.flakes);
 
-    this.focusObject = new THREE.Object3D(); // lower edge of the basal layer, where the dermis begins
-    this.focusObject.position.set(0, -2.15, 0);
+    this.membrane = makeBasementMembrane();
+    scene.add(this.membrane); // placed by outgoingPose, so that it matches the Dermis level's copy
 
     this.passage = makeTargetCell(this.textures); // the cell from the Skin level, not yet opened
     this.passage.position.z = SKIN_Z;
@@ -1908,8 +1999,24 @@ const epidermisLevel = {
   // Fades in while the cell is filling the screen, drawn the same size in both levels.
   blendWeight: (progress) => THREE.MathUtils.smoothstep(progress, CELL_FULL - 0.09, CELL_FULL + 0.04),
 
+  // Going on: down between the basal cells to the membrane, which grows until it fills the screen.
+  outgoingPose(progress) {
+    const scale = membraneScale(progress);
+    const left = 1 - THREE.MathUtils.smoothstep(progress, 0, 0.35); // share of its offset from the middle
+    const { x, y } = MEMBRANE_SPOT;
+    const shown = THREE.MathUtils.smoothstep(progress, 0.02, 0.22);
+    this.membrane.visible = shown > 0;
+    this.membrane.material.uniforms.opacity.value = shown;
+    this.membrane.scale.setScalar(scale);
+    this.membrane.position.set(x * left, y * left, 0);
+    // Gone early, before they would loom as large white shapes
+    this.flakes.material.opacity = 0.6 * (1 - THREE.MathUtils.smoothstep(progress, 0.01, 0.09));
+    return { scale, cameraZ: 8, position: [x * (left - scale), y * (left - scale), 0] };
+  },
+
   update(delta) {
     this.passage.visible = false; // only incomingPose, which runs after this, shows it
+    this.membrane.visible = false; // likewise outgoingPose
     this.time += delta;
     this.dummy.scale.setScalar(1);
     this.flakeData.forEach((flake, i) => {
@@ -1927,7 +2034,9 @@ const epidermisLevel = {
     disposeLevel(root, this.textures);
     this.passage.geometry.dispose(); // it sits outside root
     this.passage.material.dispose();
-    this.textures = this.flakes = this.flakeData = this.passage = null;
+    this.membrane.geometry.dispose();
+    this.membrane.material.dispose();
+    this.textures = this.flakes = this.flakeData = this.passage = this.membrane = null;
   },
 };
 
@@ -1992,12 +2101,32 @@ const dermisLevel = {
     rim.position.set(5, -2, 1);
     root.add(new THREE.AmbientLight(0xffd8d0, 0.7), key, rim, this.collagen, capillary, nerve);
 
+    this.membrane = makeBasementMembrane(); // the sheet from the Epidermis level, not yet opened
+    scene.add(this.membrane); // not in the group that the zoom scales
+
     this.dummy = new THREE.Object3D();
     this.time = 0;
     this.update(0);
   },
 
+  // Coming in: the membrane takes over the screen, then opens in the middle and we pass through.
+  incomingPose(progress) {
+    const scale = membraneScale(progress);
+    const corner = 8 * Math.tan(THREE.MathUtils.degToRad(25)) * Math.hypot(1, window.innerWidth / window.innerHeight);
+    const opening = clamp((progress - 0.62) / 0.33, 0, 1);
+    const { uniforms } = this.membrane.material;
+    uniforms.opacity.value = 1;
+    uniforms.hole.value = (1.15 * corner * opening ** 1.6) / scale;
+    this.membrane.visible = opening < 1;
+    this.membrane.scale.setScalar(scale);
+    return { scale: 0.75 + 0.25 * THREE.MathUtils.smoothstep(progress, 0.6, 1), cameraZ: 8 };
+  },
+
+  // Fades in while the membrane is filling the screen, drawn the same size in both levels.
+  blendWeight: (progress) => THREE.MathUtils.smoothstep(progress, MEMBRANE_FULL - 0.09, MEMBRANE_FULL + 0.04),
+
   update(delta) {
+    this.membrane.visible = false; // only incomingPose, which runs after this, shows it
     this.time += delta;
     this.fibreData.forEach((f, i) => {
       const sway = Math.sin(this.time * 0.5 + f.phase);
@@ -2012,7 +2141,9 @@ const dermisLevel = {
 
   teardown(root) {
     disposeLevel(root, this.textures);
-    this.textures = this.collagen = this.fibreData = null;
+    this.membrane.geometry.dispose(); // it sits outside root
+    this.membrane.material.dispose();
+    this.textures = this.collagen = this.fibreData = this.membrane = null;
   },
 };
 
