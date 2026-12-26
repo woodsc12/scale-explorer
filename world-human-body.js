@@ -408,167 +408,10 @@ function makeWhiteCellGeometry(radius) {
   return geometry;
 }
 
-// ──────────────────────── Skin surface details ────────────────────
-// Eight pores, each with one hair growing from its centre.
-const PORE_RADIUS = 0.11;
-const PORE_DEPTH = 0.05;
-const PORE_SEGMENTS = 6;          // grid squares across a pore
-const HAIR_LENGTH = 0.9;
-const HAIR_LENGTH_SPREAD = 0.15;  // ± share of the length
-const HAIR_ANGLE = -65;           // degrees: down and to the right
-const HAIR_ANGLE_SPREAD = 10;     // ± degrees
-const HAIR_RISE = 0.3;            // height of the tip above the base
-const LAYOUT_SEED = 41;
+// ─────────────────────────── Skin surface ─────────────────────────
 const SKIN_Z = -0.5;
 // Half the height of skin in view at rest: the camera is at z = 8 with a 50° field of view.
 const VIEW_HALF_HEIGHT = (8 - SKIN_Z) * Math.tan(THREE.MathUtils.degToRad(25));
-
-// A loose grid over the visible skin, leaving the centre, the level name and the top corners clear.
-// Worked out once from the window's shape at page load, so that resizing never moves anything.
-let skinLayout = null;
-function getSkinLayout() {
-  if (skinLayout) return skinLayout;
-  const width = window.innerWidth || 1, height = window.innerHeight || 1;
-  const aspect = width / height;
-  const halfWidth = VIEW_HALF_HEIGHT * aspect;
-  const [columns, rows] = aspect > 1.4 ? [4, 2] : aspect < 0.75 ? [2, 4] : [3, 3]; // 3 x 3 skips the middle
-  // In shares of the half-height, -1 to 1
-  const top = clamp(1 - 170 / height, 0.6, 0.85);
-  const bottom = -clamp(1 - 180 / height, 0.6, 0.85);
-
-  let seed = LAYOUT_SEED;
-  const jitter = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 2 - 1; // -1 to 1, repeatable
-  const span = columns === 2 ? 2.2 : 1.84; // two columns sit further out, to clear the centre
-  const cellWidth = (span * halfWidth) / columns;
-  const cellHeight = ((top - bottom) * VIEW_HALF_HEIGHT) / rows;
-  skinLayout = [];
-  for (let row = 0; row < rows; row++) {
-    for (let column = 0; column < columns; column++) {
-      if (columns === 3 && row === 1 && column === 1) continue;
-      const angle = HAIR_ANGLE + jitter() * HAIR_ANGLE_SPREAD;
-      const length = 1 + jitter() * HAIR_LENGTH_SPREAD;
-      const reach = HAIR_LENGTH * length;
-      // Shifted back by half a hair, so that the pore and its hair sit together in the middle of the cell
-      const x = (-span / 2) * halfWidth + (column + 0.5 + jitter() * 0.12) * cellWidth
-        - (Math.cos(THREE.MathUtils.degToRad(angle)) * reach) / 2;
-      const y = top * VIEW_HALF_HEIGHT - (row + 0.5 + jitter() * 0.12) * cellHeight
-        - (Math.sin(THREE.MathUtils.degToRad(angle)) * reach) / 2;
-      skinLayout.push({ x, y, angle, length });
-    }
-  }
-  return skinLayout;
-}
-
-// Grid line positions across a plane of half-width `half`: fine across each centre, nothing in between.
-function gridLines(half, centres) {
-  const step = (2 * PORE_RADIUS) / PORE_SEGMENTS;
-  const lines = [-half, half];
-  for (const centre of centres) {
-    for (let i = 0; i <= PORE_SEGMENTS; i++) lines.push(centre - PORE_RADIUS + i * step);
-  }
-  lines.sort((a, b) => a - b);
-  return lines.filter((line, i) => i === 0 || line - lines[i - 1] > step * 0.4);
-}
-
-// A 60 x 40 plane with a shallow, smooth bowl at each pore, shaded by the scene's own lights.
-function makeSkinGeometry() {
-  const pores = getSkinLayout();
-  const xs = gridLines(30, pores.map((pore) => pore.x));
-  const ys = gridLines(20, pores.map((pore) => pore.y)).reverse(); // PlaneGeometry runs top row first
-  const geometry = new THREE.PlaneGeometry(60, 40, xs.length - 1, ys.length - 1);
-  const { position, normal, uv } = geometry.attributes;
-  const n = new THREE.Vector3();
-  for (let i = 0; i < position.count; i++) {
-    const x = xs[i % xs.length];
-    const y = ys[Math.floor(i / xs.length)];
-    let z = 0, slopeX = 0, slopeY = 0;
-    for (const pore of pores) {
-      const dx = x - pore.x, dy = y - pore.y;
-      const inside = 1 - (dx * dx + dy * dy) / PORE_RADIUS ** 2; // 1 at the middle, 0 at the rim
-      if (inside <= 0) continue;
-      z -= PORE_DEPTH * inside ** 2;
-      const slope = (4 * PORE_DEPTH * inside) / PORE_RADIUS ** 2;
-      slopeX += slope * dx;
-      slopeY += slope * dy;
-    }
-    position.setXYZ(i, x, y, z);
-    n.set(-slopeX, -slopeY, 1).normalize(); // exact normals, so few triangles still shade smoothly
-    normal.setXYZ(i, n.x, n.y, n.z);
-    uv.setXY(i, x / 60 + 0.5, y / 40 + 0.5);
-  }
-  return geometry;
-}
-
-// The crisp edge of a pore, lit like the scene's key light (upper right): the near wall under the light
-// is in shade, and the far lip catches it.
-function makePoreTexture() {
-  const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = 128;
-  const context = canvas.getContext('2d');
-  const shade = context.createLinearGradient(98, 30, 30, 98); // upper right → lower left
-  shade.addColorStop(0, 'rgba(84, 32, 22, 0.95)');
-  shade.addColorStop(0.55, 'rgba(128, 60, 42, 0.8)');
-  shade.addColorStop(1, 'rgba(176, 98, 72, 0.55)');
-  context.fillStyle = shade;
-  context.beginPath();
-  context.arc(64, 64, 48, 0, Math.PI * 2);
-  context.fill();
-  context.lineCap = 'round';
-  context.lineWidth = 9;
-  context.strokeStyle = 'rgba(255, 222, 200, 0.95)'; // lit lip, lower left
-  context.beginPath();
-  context.arc(64, 64, 51, Math.PI * 0.35, Math.PI * 1.15);
-  context.stroke();
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  return texture;
-}
-
-// A fine tapered hair: base at the origin, running along +x and lifting away from the skin.
-function makeHairGeometry() {
-  const geometry = new THREE.CylinderGeometry(0.004, 0.022, HAIR_LENGTH, 5, 8, true)
-    .translate(0, HAIR_LENGTH / 2, 0)
-    .rotateZ(-Math.PI / 2);
-  const { position } = geometry.attributes;
-  for (let i = 0; i < position.count; i++) {
-    const t = clamp(position.getX(i) / HAIR_LENGTH, 0, 1);
-    position.setZ(i, position.getZ(i) + HAIR_RISE * t * (2 - t));
-  }
-  geometry.computeVertexNormals();
-  return geometry;
-}
-
-// One hair per pore, and the pore edges.
-function makeSkinDetails(textures) {
-  const layout = getSkinLayout();
-  const hairs = new THREE.InstancedMesh(
-    makeHairGeometry(),
-    addRimLight(new THREE.MeshStandardMaterial({ color: 0xa9785a, roughness: 0.6 }), RIM.skin),
-    layout.length
-  );
-  const map = makePoreTexture();
-  textures.push(map);
-  const size = (PORE_RADIUS * 128) / 48; // the circle drawn in the texture then has PORE_RADIUS
-  const pores = new THREE.InstancedMesh(
-    new THREE.PlaneGeometry(size, size),
-    new THREE.MeshBasicMaterial({ map, transparent: true, depthWrite: false }),
-    layout.length
-  );
-  const dummy = new THREE.Object3D();
-  layout.forEach(({ x, y, angle, length }, i) => {
-    dummy.position.set(x, y, SKIN_Z + 0.002);
-    dummy.rotation.set(0, 0, 0);
-    dummy.scale.set(1, 1, 1);
-    dummy.updateMatrix();
-    pores.setMatrixAt(i, dummy.matrix);
-    dummy.position.z = SKIN_Z + 0.012; // just above the pore, so its root is never painted over
-    dummy.rotation.z = THREE.MathUtils.degToRad(angle);
-    dummy.scale.x = length;
-    dummy.updateMatrix();
-    hairs.setMatrixAt(i, dummy.matrix);
-  });
-  return [pores, hairs];
-}
 
 // ───────────────────────── Target skin cell ──────────────────────
 // The way into the skin: one flat surface cell beside the middle of the view. It is invisible at rest, fades
@@ -748,7 +591,7 @@ function openCell(mesh, hole) {
 }
 
 // ───────────────────────────── Levels ─────────────────────────────
-// Both the placeholder and the detailed skin get the same pores, so the fade between them does not move them
+// Both the placeholder and the detailed skin get the same grain, so the fade between them does not move it
 const addSkinDetail = (material) => addDetail(material, 'pores', { scale: 13, bump: 0.22, rough: 0.12 });
 
 const skinLevel = {
@@ -781,7 +624,7 @@ const skinLevel = {
     this.overlay = null;
     this.needsDetail = !skinReady;
     const surface = new THREE.Mesh(
-      makeSkinGeometry(),
+      new THREE.PlaneGeometry(60, 40), // flat: all its relief is shading
       skinReady ? this.makeDetailMaterial() : addSkinDetail(addRimLight(new THREE.MeshPhysicalMaterial({
         color: 0xdfa58f, // average of the two skin tones
         roughness: 0.8,
@@ -812,7 +655,7 @@ const skinLevel = {
       mesh.renderOrder = 1 + i;
       mesh.visible = false;
     });
-    root.add(surface, ...makeSkinDetails(this.textures), this.neighbours, this.target);
+    root.add(surface, this.neighbours, this.target);
   },
 
   // Zooming in: one cell fades into view, moves to the middle and grows until it fills the screen.
