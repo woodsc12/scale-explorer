@@ -399,11 +399,17 @@ class SceneManager {
       this.targetScale = scale;
       this.sizeTargets();
     }
-    const aim = THREE.MathUtils.smoothstep(progress, DEAD_ZONE, 0.5);
-    this.renderLevel(lower, (lower.outgoingPose ?? outgoingPose)(progress), this.targetA, lower.focusObject, aim);
-    const arriving = upper.incomingPose?.(progress, (p) => this.focusOutline(lower, p)) ?? incomingPose(progress);
-    this.renderLevel(upper, arriving, this.targetB);
-    this.blendMaterial.uniforms.mixFactor.value = (upper.blendWeight ?? incomingWeight)(progress);
+    const weight = (upper.blendWeight ?? incomingWeight)(progress); // share of the upper level in the image
+    // A level with no share is not drawn. Its target keeps an old picture, which the blend multiplies by zero.
+    if (weight < 1) {
+      const aim = THREE.MathUtils.smoothstep(progress, DEAD_ZONE, 0.5);
+      this.renderLevel(lower, (lower.outgoingPose ?? outgoingPose)(progress), this.targetA, lower.focusObject, aim);
+    }
+    if (weight > 0) {
+      const arriving = upper.incomingPose?.(progress, (p) => this.focusOutline(lower, p)) ?? incomingPose(progress);
+      this.renderLevel(upper, arriving, this.targetB);
+    }
+    this.blendMaterial.uniforms.mixFactor.value = weight;
     this.renderer.setRenderTarget(null);
     this.renderer.render(this.blendScene, this.blendCamera);
   }
