@@ -65,6 +65,11 @@
 <button id="input-toggle" type="button">🖐 Use Hands</button>
 <div id="toast" role="status"></div>
 
+<!-- The bloom add-ons import "three" by name. This points it at the copy used everywhere else, so only one loads. -->
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.158.0/build/three.module.js" } }
+</script>
+
 <script type="module">
 import * as THREE from 'https://unpkg.com/three@0.158.0/build/three.module.js';
 import { LEVELS, buildSkinCanvases } from './world-human-body.js';
@@ -86,6 +91,8 @@ const INCOMING_SCALE = 0.2;       // inner level grows 0.2x → 1x
 const TRANSITION_RESOLUTION = 0.5; // render target size relative to the canvas, while moving
 const SHARPEN_AFTER = 0.3;        // seconds without input before a held blend goes full size
 const MAX_CANVAS_PIXELS = 1.75e6; // most pixels drawn per frame; a larger window is drawn smaller and stretched
+const BLOOM = { strength: 0.4, radius: 0.6, threshold: 0.7 }; // threshold: brightness, before screen colour conversion
+const ADDONS = 'https://unpkg.com/three@0.158.0/examples/jsm/postprocessing/';
 
 const clamp = THREE.MathUtils.clamp;
 
@@ -251,6 +258,7 @@ class SceneManager {
   active = new Map(); // level id → the scene built by its createScene()
   targetScale = TRANSITION_RESOLUTION;
   stillTime = 0;
+  composer = null; // set by enableBloom(); without it, everything is drawn straight to the screen
 
   constructor(levels) {
     this.levels = new Map(levels.map((level) => [level.id, level]));
@@ -301,6 +309,43 @@ class SceneManager {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2, capped));
     this.renderer.setSize(width, height);
     this.sizeTargets();
+    this.sizeComposer();
+  }
+
+  // Adds the glow around bright areas. The picture is drawn in linear colour, bloomed, and then converted to
+  // screen colour once, by OutputPass. (Shaders drawing into a target do not convert, the blend included.)
+  async enableBloom() {
+    const [{ EffectComposer }, { RenderPass }, { UnrealBloomPass }, { OutputPass }] = await Promise.all(
+      ['EffectComposer', 'RenderPass', 'UnrealBloomPass', 'OutputPass'].map((name) => import(`${ADDONS}${name}.js`)));
+    const composer = new EffectComposer(this.renderer);
+    composer.setPixelRatio(1); // sizeComposer() gives it the canvas size in pixels
+    this.renderPass = new RenderPass(this.blendScene, this.blendCamera); // present() sets what it draws
+    composer.addPass(this.renderPass);
+    composer.addPass(new UnrealBloomPass(
+      new THREE.Vector2(1, 1), BLOOM.strength, BLOOM.radius, BLOOM.threshold));
+    composer.addPass(new OutputPass());
+    this.composer = composer;
+    this.sizeComposer();
+  }
+
+  // The bloom pass is given the full canvas size because it halves it itself: the glow is worked out at
+  // half resolution and below.
+  sizeComposer() {
+    if (!this.composer) return;
+    const size = this.renderer.getDrawingBufferSize(new THREE.Vector2());
+    this.composer.setSize(size.x, size.y); // passes the size on to every pass
+  }
+
+  // Draws a finished view to the screen.
+  present(scene, camera) {
+    if (this.composer) {
+      this.renderPass.scene = scene;
+      this.renderPass.camera = camera;
+      this.composer.render();
+    } else {
+      this.renderer.setRenderTarget(null);
+      this.renderer.render(scene, camera);
+    }
   }
 
   // Moving to another monitor can change devicePixelRatio without a resize event.
@@ -367,7 +412,8 @@ class SceneManager {
     }
     this.renderer.setRenderTarget(target);
     this.renderer.setClearColor(entry.clearColor);
-    this.renderer.render(scene, camera);
+    if (target) this.renderer.render(scene, camera);
+    else this.present(scene, camera);
   }
 
   // Where the outline of a level's focus sphere appears at a given progress of zooming out of that level:
@@ -410,8 +456,7 @@ class SceneManager {
       this.renderLevel(upper, arriving, this.targetB);
     }
     this.blendMaterial.uniforms.mixFactor.value = weight;
-    this.renderer.setRenderTarget(null);
-    this.renderer.render(this.blendScene, this.blendCamera);
+    this.present(this.blendScene, this.blendCamera);
   }
 }
 
@@ -455,6 +500,11 @@ const ui = new UIOverlay();
 const perf = new URLSearchParams(location.search).get('perf') === '1'
   ? new (await import('./perf.js')).PerfTest(sceneManager.renderer)
   : null;
+// Demo mode for stronger graphics chips: ?bloom=1 adds a glow that costs too much for integrated ones.
+// Without it no composer is made and nothing extra is loaded or drawn.
+if (new URLSearchParams(location.search).get('bloom') === '1') {
+  await sceneManager.enableBloom().catch((error) => console.warn('Bloom could not start:', error));
+}
 
 // ──────────────────────────── Input switching ─────────────────────
 // hands-adapter.js is loaded on first use, so scroll mode never depends on it.
