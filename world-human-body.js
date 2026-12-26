@@ -851,8 +851,27 @@ const bloodLevel = {
     this.dummy = new THREE.Object3D();
     root.add(wall, makeVesselRim(), this.cells, this.platelets, this.whiteCell);
     this.focusObject = this.whiteCell; // the zoom heads for this cell
+
+    this.lining = makeVesselLining(); // the wall from the Dermis level, not yet opened
+    scene.add(this.lining); // not in the group that the zoom scales
     this.update(0);
   },
+
+  // Coming in: the wall takes over the screen, then opens in the middle onto the flowing blood.
+  incomingPose(progress) {
+    const size = liningSize(progress);
+    const corner = 8 * Math.tan(THREE.MathUtils.degToRad(25)) * Math.hypot(1, window.innerWidth / window.innerHeight);
+    const opening = clamp((progress - 0.62) / 0.33, 0, 1);
+    const { uniforms } = this.lining.material;
+    uniforms.opacity.value = 1;
+    uniforms.hole.value = (1.15 * corner * opening ** 1.6) / size;
+    this.lining.visible = opening < 1;
+    this.lining.scale.setScalar(size);
+    return { scale: 0.75 + 0.25 * THREE.MathUtils.smoothstep(progress, 0.6, 1), cameraZ: 8 };
+  },
+
+  // Fades in while the wall is filling the screen, drawn the same size in both levels.
+  blendWeight: (progress) => THREE.MathUtils.smoothstep(progress, LINING_FULL - 0.09, LINING_FULL + 0.04),
 
   // Moves cells along their lanes and writes their instance matrices.
   flow(mesh, cells, delta) {
@@ -872,6 +891,7 @@ const bloodLevel = {
   },
 
   update(delta) {
+    this.lining.visible = false; // only incomingPose, which runs after this, shows it
     this.flow(this.cells, this.cellData, delta);
     this.flow(this.platelets, this.plateletData, delta);
     // The wall slides left and the white cell turns clockwise at the matching rate: rolling, no skidding
@@ -883,7 +903,9 @@ const bloodLevel = {
   teardown(root) {
     disposeLevel(root, this.textures);
     this.textures = this.wallMap = this.cells = this.cellData = this.platelets = this.plateletData = null;
-    this.whiteCell = null;
+    this.lining.geometry.dispose(); // it sits outside root
+    this.lining.material.dispose();
+    this.whiteCell = this.lining = null;
   },
 };
 
@@ -2040,6 +2062,104 @@ const epidermisLevel = {
   },
 };
 
+// ───────────────────────── Vessel lining ─────────────────────────
+// The way from the Dermis into the Blood Vessel: the zoom closes on the side of the small vessel, its lining
+// cells fade in until they fill the screen, and they open onto the blood. Filling the screen also hides the
+// turn from a vessel running down the view to one running across it. NOT TO SCALE: the Dermis strand is
+// drawn as a capillary, but the vessel inside is venule-sized.
+const LINING_HALF = 0.34;          // the radius of the Dermis strand
+const LINING_X = -2.2;             // where that strand crosses the middle height
+const LINING_FRONT = 0.37;         // depth of the side facing the camera there
+const LINING_GROWTH = 40;          // magnification at which the wall is well past the edges of the screen
+const LINING_FULL = 0.55;          // zoom progress at which that is reached
+
+const liningScale = (progress) => Math.pow(LINING_GROWTH, Math.min(progress / LINING_FULL, 1));
+// The decal sits 8 units from the camera, a little further off than the vessel wall it covers
+const liningSize = (progress) => liningScale(progress) * (8 / (8 - LINING_FRONT));
+
+// A decal along the strand: flat lining cells, each with a nucleus, long in the direction of flow. Drawn by
+// a shader so that it stays sharp, unlit so that both levels draw exactly the same picture.
+function makeVesselLining() {
+  const material = new THREE.ShaderMaterial({
+    uniforms: {
+      opacity: { value: 0 },
+      hole: { value: 0 },
+      base: { value: new THREE.Color(0x9c151c) },
+      seam: { value: new THREE.Color(0xd4655c) },
+      deep: { value: new THREE.Color(0x620a14) },
+      radius: { value: LINING_HALF },
+      depth: { value: 8 - LINING_FRONT }, // camera to the zoom point, in the strand's own units
+      shift: { value: 0 },                // how far the zoom point still is from the middle
+      bend: { value: 0 },                 // 1 while the whole strand is in view, 0 once the wall fills it
+    },
+    // The strand bends towards and away from the camera, so the decal is given the same perspective
+    vertexShader: /* glsl */`
+      uniform float depth, shift, bend;
+      varying vec2 p;
+      void main() {
+        p = position.xy;
+        float nearer = 0.3 * sin(p.y * 1.7) * bend;
+        float k = depth / max(depth - nearer, 0.4 * depth);
+        vec2 moved = vec2((shift + p.x) * k - shift, p.y * k);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(moved, 0.0, 1.0);
+      }`,
+    fragmentShader: /* glsl */`
+      uniform float opacity, hole, radius, depth, bend;
+      uniform vec3 base, seam, deep;
+      varying vec2 p;
+
+      vec2 random2(vec2 cell) {
+        return fract(sin(vec2(dot(cell, vec2(127.1, 311.7)), dot(cell, vec2(269.5, 183.3)))) * 43758.5453);
+      }
+
+      void main() {
+        float across = p.x - 0.4 * sin(p.y * 1.1);       // distance from the strand's centre line
+        vec2 q = vec2(across * 22.0, p.y * 10.0);        // one unit per cell
+        q += 0.12 * vec2(sin(q.y * 2.3), sin(q.x * 2.9)); // wavy cell borders
+        vec2 i = floor(q), f = fract(q);
+        float first = 9.0, second = 9.0;
+        vec2 toSeed = vec2(0.0);
+        for (int y = -1; y <= 1; y++) {
+          for (int x = -1; x <= 1; x++) {
+            vec2 step = vec2(float(x), float(y));
+            vec2 offset = step + 0.15 + 0.7 * random2(i + step) - f;
+            float distance = length(offset);
+            if (distance < first) { second = first; first = distance; toSeed = offset; }
+            else if (distance < second) second = distance;
+          }
+        }
+        float soft = max(fwidth(q.x), fwidth(q.y));
+        float fine = clamp(1.6 - soft * 3.0, 0.0, 1.0);  // no detail where it is too small to draw cleanly
+        float border = (1.0 - smoothstep(0.05, 0.11 + soft, second - first)) * fine;
+        float nucleus = (1.0 - smoothstep(0.2 - soft, 0.24 + soft, length(toSeed * vec2(1.35, 0.85)))) * fine;
+        vec2 cell = floor(q + toSeed);
+        vec3 color = base * (0.86 + 0.28 * random2(cell).x * fine);
+        color = mix(color, deep, nucleus * 0.85);
+        color = mix(color, seam, border * 0.75);
+
+        float edge = max(length(fwidth(p)), 1e-6);
+        // A round strand looks narrower than its front face would, seen from close by
+        float outline = radius * mix(1.0, depth / (depth + radius), bend);
+        float inside = 1.0 - smoothstep(outline * 0.75, outline * 0.98, abs(across));
+        // Only near the zoom point: further along, depth differs and the decal would drift off the strand
+        inside *= 1.0 - smoothstep(1.2, 2.4, abs(p.y));
+        float angle = atan(p.y, p.x);
+        float ragged = 1.0 + 0.09 * sin(angle * 3.0 + 1.0) + 0.05 * sin(angle * 7.0);
+        float open = hole * ragged;
+        float opened = hole > 0.0 ? smoothstep(open - edge, open + edge, length(p)) : 1.0;
+        if (hole > 0.0) color = mix(color, deep, 1.0 - smoothstep(open, open * 1.3 + edge, length(p)));
+
+        gl_FragColor = vec4(color, opacity * inside * opened);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthTest: false, depthWrite: false,
+  });
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 12, 4, 480), material);
+  mesh.renderOrder = 10;
+  mesh.frustumCulled = false;
+  return mesh;
+}
+
 // ─────────────────────────────── Dermis ───────────────────────────
 // A loose weave of collagen, with a capillary and a nerve fibre running down through it.
 const COLLAGEN_COUNT = 30;
@@ -2093,7 +2213,8 @@ const dermisLevel = {
       new THREE.MeshStandardMaterial({
         color: 0xc8dc40, roughness: 0.5, emissive: 0x8a9c18, emissiveIntensity: 0.35,
       }));
-    this.focusObject = capillary; // leads to the blood vessel level
+    this.lining = makeVesselLining();
+    scene.add(this.lining); // placed by outgoingPose, so that it matches the Blood Vessel level's copy
 
     const key = new THREE.DirectionalLight(0xfff0e0, 1.8);
     key.position.set(-3, 4, 5);
@@ -2125,7 +2246,25 @@ const dermisLevel = {
   // Fades in while the membrane is filling the screen, drawn the same size in both levels.
   blendWeight: (progress) => THREE.MathUtils.smoothstep(progress, MEMBRANE_FULL - 0.09, MEMBRANE_FULL + 0.04),
 
+  // Going on: the camera closes on the side of the vessel, and its lining cells appear.
+  outgoingPose(progress) {
+    const scale = liningScale(progress);
+    const left = 1 - THREE.MathUtils.smoothstep(progress, 0, 0.35); // share of its offset from the middle
+    const cameraZ = LINING_FRONT + (8 - LINING_FRONT) / scale;
+    const shown = THREE.MathUtils.smoothstep(progress, 0.12, 0.45);
+    this.lining.visible = shown > 0;
+    const { uniforms } = this.lining.material;
+    uniforms.opacity.value = shown;
+    uniforms.depth.value = (8 - LINING_FRONT) / scale;
+    uniforms.shift.value = LINING_X * left;
+    uniforms.bend.value = 1 - THREE.MathUtils.smoothstep(progress, 0.3, 0.45);
+    this.lining.scale.setScalar(liningSize(progress));
+    this.lining.position.set(LINING_X * left * liningSize(progress), 0, cameraZ - 8);
+    return { scale: 1, cameraZ, position: [-LINING_X * (1 - left), 0, 0] };
+  },
+
   update(delta) {
+    this.lining.visible = false; // only outgoingPose, which runs after this, shows it
     this.membrane.visible = false; // only incomingPose, which runs after this, shows it
     this.time += delta;
     this.fibreData.forEach((f, i) => {
@@ -2143,7 +2282,9 @@ const dermisLevel = {
     disposeLevel(root, this.textures);
     this.membrane.geometry.dispose(); // it sits outside root
     this.membrane.material.dispose();
-    this.textures = this.collagen = this.fibreData = this.membrane = null;
+    this.lining.geometry.dispose();
+    this.lining.material.dispose();
+    this.textures = this.collagen = this.fibreData = this.membrane = this.lining = null;
   },
 };
 
