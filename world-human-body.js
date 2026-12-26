@@ -1691,12 +1691,18 @@ const cellInteriorLevel = {
     key.position.set(4, 5, 6);
     const fill = new THREE.DirectionalLight(0x9db8ff, 0.8);
     fill.position.set(-6, -2, 3);
-    root.add(
-      new THREE.AmbientLight(0xff6a6a, 0.8), key, fill,
+    // Grouped so that each moves as one thing
+    this.chromatin = nucleus.chromatin;
+    this.nucleus = new THREE.Group().add(
       new THREE.Mesh(makeOpenSphere(NUCLEUS_RADIUS, 56, 32),
         addChromatinDetail(addRimLight(solid(0x7c5cb8, { side: THREE.DoubleSide }), RIM.nucleus), NUCLEUS_RADIUS)),
       nucleus.inner, ...nucleus.lips, nucleus.chromatin, nucleus.rings, nucleus.holes,
-      makeEndoplasmicReticulum(), makeRibosomes(), ...this.mitochondria,
+    );
+    this.reticulum = new THREE.Group().add(makeEndoplasmicReticulum(), makeRibosomes()); // ribosomes stay on it
+
+    root.add(
+      new THREE.AmbientLight(0xff6a6a, 0.8), key, fill,
+      this.nucleus, this.reticulum, ...this.mitochondria,
       // The edge of the cell, just in view at the sides
       new THREE.Mesh(new THREE.TorusGeometry(CELL_RADIUS, 0.07, 5, 96),
         addRimLight(solid(0xd9b8b4), RIM.whiteCell)),
@@ -1709,9 +1715,24 @@ const cellInteriorLevel = {
 
   update(delta) {
     this.time += delta;
+    const t = this.time;
+    // Each mitochondrion sways, drifts and swells out of step with the others
     this.mitochondria.forEach((group, i) => {
-      group.rotation.z = MITOCHONDRIA[i][3] + 0.06 * Math.sin(this.time * 0.5 + i * 2);
+      const [x, y, z, turn] = MITOCHONDRIA[i];
+      group.rotation.z = turn + 0.08 * Math.sin(t * 0.5 + i * 2);
+      group.position.set(x + 0.11 * Math.sin(t * 0.4 + i * 1.7), y + 0.11 * Math.sin(t * 0.33 + i * 2.9), z);
+      group.scale.setScalar(1 + 0.027 * Math.sin(t * 0.7 + i * 2.3));
     });
+    this.reticulum.rotation.z = 0.024 * Math.sin(t * 0.3);
+    this.reticulum.scale.setScalar(1 + 0.011 * Math.sin(t * 0.55 + 1));
+    this.breathe(1);
+  },
+
+  // Moves the nucleus; `amount` runs from 1, in full, to 0, at rest. It must be at rest before the Nucleus
+  // level is first drawn, because that level's copy of the envelope does not move.
+  breathe(amount) {
+    this.nucleus.scale.setScalar(1 + 0.011 * amount * Math.sin(this.time * 0.7));
+    this.chromatin.quaternion.setFromAxisAngle(WINDOW_AXIS, 0.135 * amount * Math.sin(this.time * 0.35));
   },
 
   // Coming in: the camera approaches the membrane, which opens once it has taken over the screen.
@@ -1728,12 +1749,13 @@ const cellInteriorLevel = {
   // Going on: the camera closes in on the nucleus and stops short of it.
   outgoingPose(progress) {
     this.entry.visible = false;
+    this.breathe(1 - THREE.MathUtils.smoothstep(progress, 0, 0.35));
     return { scale: 1, cameraZ: nucleusCameraZ(progress) };
   },
 
   teardown(root) {
     disposeLevel(root, this.textures);
-    this.textures = this.entry = this.mitochondria = null;
+    this.textures = this.entry = this.mitochondria = this.nucleus = this.chromatin = this.reticulum = null;
   },
 };
 
@@ -1968,8 +1990,22 @@ const nucleusLevel = {
     this.textures = [makeGradientTexture(['#2a1426', '#44223a', '#26111f'])];
     scene.background = this.textures[0];
 
+    const fibres = makeFibres();
+    this.clumps = makeClumps();
+    this.nucleolus = makeNucleolus();
     this.inside = new THREE.Group();
-    this.inside.add(...makeSection(), ...makeFarWall(), ...makeFibres(), makeClumps(), ...makeNucleolus());
+    this.inside.add(...makeSection(), ...makeFarWall(), ...fibres, this.clumps, ...this.nucleolus);
+
+    // Where each fibre lies at rest, which it drifts about
+    const placed = new THREE.Matrix4();
+    this.fibreData = fibres.flatMap((mesh, shape) => Array.from({ length: mesh.count }, (_, i) => {
+      mesh.getMatrixAt(i, placed);
+      const position = new THREE.Vector3(), turn = new THREE.Quaternion(), size = new THREE.Vector3();
+      placed.decompose(position, turn, size);
+      return { mesh, i, position, turn, size, phase: (i * fibres.length + shape) * 2.4 };
+    }));
+    this.dummy = new THREE.Object3D();
+    this.twist = new THREE.Quaternion();
 
     // The nucleus seen from outside, shown only on the way in and out
     this.parts = makeNucleusParts();
@@ -1997,7 +2033,29 @@ const nucleusLevel = {
 
   update(delta) {
     this.time += delta;
-    this.inside.rotation.z = 0.012 * Math.sin(this.time * 0.3);
+    const t = this.time;
+    this.inside.rotation.z = 0.016 * Math.sin(t * 0.3);
+
+    // Fibres drift, and twist about their own length
+    const along = new THREE.Vector3(1, 0, 0);
+    for (const { mesh, i, position, turn, size, phase } of this.fibreData) {
+      this.dummy.position.set(position.x + 0.07 * Math.sin(t * 0.45 + phase),
+        position.y + 0.07 * Math.sin(t * 0.37 + phase * 1.7), position.z);
+      this.dummy.quaternion.copy(turn).multiply(this.twist.setFromAxisAngle(along, 0.16 * Math.sin(t * 0.5 + phase)));
+      this.dummy.scale.copy(size);
+      this.dummy.updateMatrix();
+      mesh.setMatrixAt(i, this.dummy.matrix);
+      mesh.instanceMatrix.needsUpdate = true;
+    }
+
+    // Moved only as a whole: the grain on each clump is tied to its place, and would slide if it moved alone
+    this.clumps.scale.setScalar(1 + 0.008 * Math.sin(t * 0.6));
+
+    const swell = 1 + 0.027 * Math.sin(t * 0.8);
+    const [body, granules] = this.nucleolus;
+    body.scale.setScalar(swell);
+    granules.scale.setScalar(swell);
+    granules.position.copy(NUCLEOLUS).multiplyScalar(1 - swell); // keeps them centred on the body
   },
 
   // Coming in: the camera stays put and the nucleus comes to it, matching what Cell Interior shows.
@@ -2045,6 +2103,7 @@ const nucleusLevel = {
   teardown(root) {
     disposeLevel(root, this.textures);
     this.textures = this.inside = this.outside = this.shell = this.parts = this.pores = null;
+    this.clumps = this.nucleolus = this.fibreData = null;
   },
 };
 
