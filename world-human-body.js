@@ -19,6 +19,61 @@ function disposeLevel(root, textures) {
   for (const texture of textures) texture.dispose();
 }
 
+// ───────────────────────── Shader additions ───────────────────────
+// Adds a change to a lit material's shader, keeping any added before it. Every addition must go through here:
+// assigning onBeforeCompile directly would replace the others. `tag` names the code that `inject` puts in, and
+// must differ if that code does, because materials with the same tags share one compiled program.
+function chainShader(material, tag, inject) {
+  const previous = material.onBeforeCompile;
+  const tags = [...(material.userData.shaderTags ?? []), tag];
+  material.userData.shaderTags = tags;
+  material.onBeforeCompile = function (shader, renderer) {
+    previous.call(this, shader, renderer);
+    inject(shader, renderer);
+  };
+  const key = tags.join('|');
+  material.customProgramCacheKey = () => key;
+  return material;
+}
+
+// One colour per object, not per level, so that nothing changes colour during a cross-fade.
+const RIM = {
+  skin: 0xffb49a,      // warm peach-pink
+  epidermis: 0xffb45a, // soft amber
+  dermis: 0xff7a80,    // warm rose
+  blood: 0xc8101c,     // deep red
+  whiteCell: 0xbfdcff, // cool blue-white
+  organelle: 0x66d9e8, // soft cyan
+  nucleus: 0xa070ff,   // violet
+};
+
+// A glow along edges that turn away from the camera, suggesting light scattered through from behind.
+// Artistic, NOT TO SCALE: real cells have no such outline. `power` sets how tight the edge is, `strength`
+// how bright. It follows the shape of the surface and ignores bump detail.
+function addRimLight(material, color, power = 1.75, strength = 0.25) {
+  const uniforms = {
+    rimColor: { value: new THREE.Color(color) },
+    rimPower: { value: power },
+    rimStrength: { value: strength },
+  };
+  return chainShader(material, 'rim', (shader) => {
+    const declare = '#include <common>';
+    const apply = '#include <emissivemap_fragment>';
+    if (![declare, apply].every((anchor) => shader.fragmentShader.includes(anchor))) {
+      console.warn('Rim light skipped: the shader is not the expected three.js r158 one', material.type);
+      return;
+    }
+    Object.assign(shader.uniforms, uniforms);
+    shader.fragmentShader = shader.fragmentShader
+      .replace(declare, `${declare}
+        uniform vec3 rimColor;
+        uniform float rimPower, rimStrength;`)
+      .replace(apply, `${apply}
+        totalEmissiveRadiance += rimColor * rimStrength
+          * pow(1.0 - saturate(dot(nonPerturbedNormal, normalize(vViewPosition))), rimPower);`);
+  });
+}
+
 // ──────────────────────── Procedural textures ─────────────────────
 // Canvases are built once, in short slices so the page stays responsive, then cached.
 // Each level entry makes (and later disposes) its own textures from them.
@@ -332,7 +387,7 @@ function makeSkinDetails(textures) {
   const layout = getSkinLayout();
   const hairs = new THREE.InstancedMesh(
     makeHairGeometry(),
-    new THREE.MeshStandardMaterial({ color: 0xa9785a, roughness: 0.6 }),
+    addRimLight(new THREE.MeshStandardMaterial({ color: 0xa9785a, roughness: 0.6 }), RIM.skin),
     layout.length
   );
   const map = makePoreTexture();
@@ -550,7 +605,7 @@ const skinLevel = {
     const emissiveMap = makeTexture('skin-glow', 3, 2);
     emissiveMap.colorSpace = THREE.SRGBColorSpace;
     this.textures.push(map, bumpMap, emissiveMap);
-    return new THREE.MeshPhysicalMaterial({
+    return addRimLight(new THREE.MeshPhysicalMaterial({
       color: 0xffffff, // the map carries the skin tones
       map,
       bumpMap,
@@ -559,7 +614,7 @@ const skinLevel = {
       emissive: 0xffffff,
       emissiveMap,
       emissiveIntensity: 0.16,
-    });
+    }), RIM.skin);
   },
 
   setup(root, scene) {
@@ -568,12 +623,12 @@ const skinLevel = {
     this.needsDetail = !skinReady;
     const surface = new THREE.Mesh(
       makeSkinGeometry(),
-      skinReady ? this.makeDetailMaterial() : new THREE.MeshPhysicalMaterial({
+      skinReady ? this.makeDetailMaterial() : addRimLight(new THREE.MeshPhysicalMaterial({
         color: 0xdfa58f, // average of the two skin tones
         roughness: 0.8,
         emissive: 0xb0401f,
         emissiveIntensity: 0.16,
-      })
+      }), RIM.skin)
     );
     this.surface = surface;
     surface.position.z = SKIN_Z;
@@ -760,9 +815,9 @@ function makeVesselWall(textures) {
     THREE.MathUtils.degToRad(80), THREE.MathUtils.degToRad(200))
     .rotateZ(Math.PI / 2)
     .translate(0, VESSEL_AXIS_Y, 0);
-  const material = new THREE.MeshStandardMaterial({
+  const material = addRimLight(new THREE.MeshStandardMaterial({
     map, bumpMap: map, bumpScale: 0.04, roughness: 0.75, side: THREE.BackSide,
-  });
+  }), RIM.blood);
   return new THREE.Mesh(geometry, material);
 }
 
@@ -774,7 +829,7 @@ function makeVesselRim() {
   geometry.setAttribute('color', new THREE.Float32BufferAttribute(
     [1, 1, 1, 1, 1, 1, 0.04, 0.02, 0.02, 0.04, 0.02, 0.02], 3));
   const rim = new THREE.Mesh(geometry,
-    new THREE.MeshStandardMaterial({ color: 0xa04a4e, vertexColors: true, roughness: 0.8 }));
+    addRimLight(new THREE.MeshStandardMaterial({ color: 0xa04a4e, vertexColors: true, roughness: 0.8 }), RIM.blood));
   rim.position.set(0, VESSEL_AXIS_Y + VESSEL_RADIUS * Math.sin(lip) - 0.225, VESSEL_RADIUS * Math.cos(lip));
   return rim;
 }
@@ -811,9 +866,9 @@ const bloodLevel = {
     const lanes = makeLanes();
     this.cells = new THREE.InstancedMesh(
       makeRedCellGeometry(RED_RADIUS, 12, 28),
-      new THREE.MeshStandardMaterial({
+      addRimLight(new THREE.MeshStandardMaterial({
         color: 0xcc2222, roughness: 0.4, metalness: 0.0, transparent: true, opacity: 0.85,
-      }),
+      }), RIM.blood),
       RED_COUNT
     );
     this.cellData = fillLanes(lanes.red, RED_COUNT).map((cell) => ({
@@ -825,7 +880,7 @@ const bloodLevel = {
 
     this.platelets = new THREE.InstancedMesh(
       makePlateletGeometry(),
-      new THREE.MeshStandardMaterial({ color: 0xf0d9a8, roughness: 0.6 }),
+      addRimLight(new THREE.MeshStandardMaterial({ color: 0xf0d9a8, roughness: 0.6 }), RIM.blood),
       PLATELET_COUNT
     );
     this.plateletData = fillLanes(lanes.platelet, PLATELET_COUNT).map((cell) => ({
@@ -837,7 +892,7 @@ const bloodLevel = {
 
     this.whiteCell = new THREE.Mesh(
       makeWhiteCellGeometry(WHITE_RADIUS),
-      new THREE.MeshPhysicalMaterial({ color: 0xeeeedd, vertexColors: true, roughness: 0.7 })
+      addRimLight(new THREE.MeshPhysicalMaterial({ color: 0xeeeedd, vertexColors: true, roughness: 0.7 }), RIM.whiteCell)
     );
     this.whiteCell.position.set(0, WHITE_Y, 0);
     this.whiteCell.userData.radius = WHITE_RADIUS; // lets the zoom match the close-up's outline to it
@@ -1087,7 +1142,7 @@ function makeProteins(folds) {
     return { n, axis: n, radius, length: radius * 1.6 };
   });
   return makeSurfaceBumps(folds, new THREE.IcosahedronGeometry(1, 0),
-    new THREE.MeshStandardMaterial({ color: 0xe6c9d8, roughness: 0.6 }), entries);
+    addRimLight(new THREE.MeshStandardMaterial({ color: 0xe6c9d8, roughness: 0.6 }), RIM.whiteCell), entries);
 }
 
 // Out-of-focus red cells far behind: a soft disc with a paler middle, in the vessel's reds.
@@ -1115,7 +1170,8 @@ const wbcSurfaceLevel = {
     scene.background = this.textures[0];
 
     const folds = makeFolds();
-    const skin = () => new THREE.MeshPhysicalMaterial({ color: 0xeeeedd, vertexColors: true, roughness: 0.7 });
+    const skin = () => addRimLight(
+      new THREE.MeshPhysicalMaterial({ color: 0xeeeedd, vertexColors: true, roughness: 0.7 }), RIM.whiteCell);
     const ruffleMaterial = skin();
     ruffleMaterial.side = THREE.DoubleSide;
     ruffleMaterial.emissive.setHex(0x4a2c38); // thin sheets let light through: their far side is not dark
@@ -1124,7 +1180,8 @@ const wbcSurfaceLevel = {
     this.cell.add(
       new THREE.Mesh(makeDomeGeometry(folds), skin()),
       new THREE.Mesh(makeRuffleGeometry(folds), ruffleMaterial),
-      makeMicrovilli(folds, new THREE.MeshPhysicalMaterial({ color: 0xeeeedd, roughness: 0.7 })),
+      makeMicrovilli(folds, addRimLight(
+        new THREE.MeshPhysicalMaterial({ color: 0xeeeedd, roughness: 0.7 }), RIM.whiteCell)),
       makeProteins(folds),
     );
 
@@ -1241,13 +1298,15 @@ function makeChromatin() {
     color.toArray(colors, i * 3);
   }
   geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  return new THREE.Mesh(geometry, solid(0xffffff, { vertexColors: true }));
+  return new THREE.Mesh(geometry, addRimLight(solid(0xffffff, { vertexColors: true }), RIM.nucleus));
 }
 
 // Nuclear pores: small rings with a dark centre, drawn a little under twice their real 0.12 μm.
 function makePores() {
-  const rings = new THREE.InstancedMesh(new THREE.TorusGeometry(0.07, 0.028, 4, 8), solid(0xc4acec), PORE_COUNT);
-  const holes = new THREE.InstancedMesh(new THREE.CircleGeometry(0.05, 8), solid(0x2c1a50), PORE_COUNT);
+  const rings = new THREE.InstancedMesh(new THREE.TorusGeometry(0.07, 0.028, 4, 8),
+    addRimLight(solid(0xc4acec), RIM.nucleus), PORE_COUNT);
+  const holes = new THREE.InstancedMesh(new THREE.CircleGeometry(0.05, 8),
+    addRimLight(solid(0x2c1a50), RIM.nucleus), PORE_COUNT);
   const dummy = new THREE.Object3D();
   const n = new THREE.Vector3();
   let placed = 0;
@@ -1311,9 +1370,9 @@ function makeMitochondria() {
   const closed = makeBeanShell(14, 0, Math.PI * 2);
   const open = makeBeanShell(8, Math.PI / 2, Math.PI); // the back half
   const cristae = makeCristae();
-  const outer = solid(0xd07838);
-  const inside = solid(0x8a3c20, { side: THREE.DoubleSide });
-  const fold = solid(0xf6b070);
+  const outer = addRimLight(solid(0xd07838), RIM.organelle);
+  const inside = addRimLight(solid(0x8a3c20, { side: THREE.DoubleSide }), RIM.organelle);
+  const fold = addRimLight(solid(0xf6b070), RIM.organelle);
   return MITOCHONDRIA.map(([x, y, z, turn, cut]) => {
     const group = new THREE.Group();
     if (cut) group.add(new THREE.Mesh(open, inside), new THREE.Mesh(cristae, fold));
@@ -1368,12 +1427,13 @@ function makeEndoplasmicReticulum() {
     }
   });
   return new THREE.Mesh(makeIndexedGeometry(positions, colors, index),
-    solid(0xb85878, { side: THREE.DoubleSide, emissive: 0x2a0c18 }));
+    addRimLight(solid(0xb85878, { side: THREE.DoubleSide, emissive: 0x2a0c18 }), RIM.organelle));
 }
 
 // Ribosomes on the ER. NOT TO SCALE: drawn about three times their real 0.025 μm.
 function makeRibosomes() {
-  const mesh = new THREE.InstancedMesh(new THREE.OctahedronGeometry(0.035, 0), solid(0xf4cede), RIBOSOME_COUNT);
+  const mesh = new THREE.InstancedMesh(new THREE.OctahedronGeometry(0.035, 0),
+    addRimLight(solid(0xf4cede), RIM.organelle), RIBOSOME_COUNT);
   const dummy = new THREE.Object3D();
   for (let i = 0; i < RIBOSOME_COUNT; i++) {
     const s = i % ER_SHEETS.length;
@@ -1407,9 +1467,9 @@ function makeEntryMembrane() {
   geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
   geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
   geometry.setIndex(index);
-  const mesh = new THREE.Mesh(geometry, new THREE.MeshPhysicalMaterial({
+  const mesh = new THREE.Mesh(geometry, addRimLight(new THREE.MeshPhysicalMaterial({
     color: 0xeeeedd, vertexColors: true, roughness: 0.7, side: THREE.DoubleSide,
-  }));
+  }), RIM.whiteCell));
   mesh.position.z = ENTRY_Z;
   mesh.frustumCulled = false; // it is reshaped as it opens
   return mesh;
@@ -1439,10 +1499,11 @@ function openEntryMembrane(mesh, hole) {
 
 // What is in and on the nucleus envelope, as seen from the cytoplasm. Also used on the way into the Nucleus level, so the two line up.
 function makeNucleusParts() {
-  const lip = solid(0xe4d4ff);
+  const lip = addRimLight(solid(0xe4d4ff), RIM.nucleus);
   const [rings, holes] = makePores();
   return {
-    inner: new THREE.Mesh(makeOpenSphere(NUCLEUS_INNER, 40, 24), solid(0x5c409a, { side: THREE.DoubleSide })),
+    inner: new THREE.Mesh(makeOpenSphere(NUCLEUS_INNER, 40, 24),
+      addRimLight(solid(0x5c409a, { side: THREE.DoubleSide }), RIM.nucleus)),
     lips: [makeWindowLip(NUCLEUS_RADIUS, lip), makeWindowLip(NUCLEUS_INNER, lip)],
     chromatin: makeChromatin(), rings, holes,
   };
@@ -1469,11 +1530,13 @@ const cellInteriorLevel = {
     fill.position.set(-6, -2, 3);
     root.add(
       new THREE.AmbientLight(0xff6a6a, 0.8), key, fill,
-      new THREE.Mesh(makeOpenSphere(NUCLEUS_RADIUS, 56, 32), solid(0x7c5cb8, { side: THREE.DoubleSide })),
+      new THREE.Mesh(makeOpenSphere(NUCLEUS_RADIUS, 56, 32),
+        addRimLight(solid(0x7c5cb8, { side: THREE.DoubleSide }), RIM.nucleus)),
       nucleus.inner, ...nucleus.lips, nucleus.chromatin, nucleus.rings, nucleus.holes,
       makeEndoplasmicReticulum(), makeRibosomes(), ...this.mitochondria,
       // The edge of the cell, just in view at the sides
-      new THREE.Mesh(new THREE.TorusGeometry(CELL_RADIUS, 0.07, 5, 96), solid(0xd9b8b4)),
+      new THREE.Mesh(new THREE.TorusGeometry(CELL_RADIUS, 0.07, 5, 96),
+        addRimLight(solid(0xd9b8b4), RIM.whiteCell)),
       this.entry,
     );
 
@@ -1528,10 +1591,11 @@ const NUCLEOLUS_RADIUS = 0.9;     // about 1.2 μm across
 function makeSection() {
   const step = (Math.PI * 2) / SECTION_PORES;
   const gap = 0.07;               // radians, about 0.17 μm
-  const material = solid(0xd9c6fa);
+  const material = addRimLight(solid(0xd9c6fa), RIM.nucleus);
   const meshes = [SECTION_OUTER, SECTION_INNER].map((radius) => new THREE.InstancedMesh(
     new THREE.TorusGeometry(radius, 0.045, 5, 16, step - gap), material, SECTION_PORES));
-  const nubs = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.075, 1), solid(0xb596e4), SECTION_PORES * 2);
+  const nubs = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.075, 1),
+    addRimLight(solid(0xb596e4), RIM.nucleus), SECTION_PORES * 2);
   const dummy = new THREE.Object3D();
   for (let i = 0; i < SECTION_PORES; i++) {
     dummy.position.set(0, 0, 0);
@@ -1556,9 +1620,11 @@ function makeSection() {
 function makeFarWall() {
   const wall = new THREE.Mesh(
     new THREE.SphereGeometry(SECTION_OUTER, 48, 24, 0, Math.PI * 2, 0, Math.PI / 2).rotateX(-Math.PI / 2),
-    solid(0x4a2f78, { side: THREE.BackSide }));
-  const rings = new THREE.InstancedMesh(new THREE.TorusGeometry(0.09, 0.035, 4, 8), solid(0x8d6fc4), WALL_PORES);
-  const holes = new THREE.InstancedMesh(new THREE.CircleGeometry(0.065, 8), solid(0x1c0f38), WALL_PORES);
+    addRimLight(solid(0x4a2f78, { side: THREE.BackSide }), RIM.nucleus));
+  const rings = new THREE.InstancedMesh(new THREE.TorusGeometry(0.09, 0.035, 4, 8),
+    addRimLight(solid(0x8d6fc4), RIM.nucleus), WALL_PORES);
+  const holes = new THREE.InstancedMesh(new THREE.CircleGeometry(0.065, 8),
+    addRimLight(solid(0x1c0f38), RIM.nucleus), WALL_PORES);
   const dummy = new THREE.Object3D();
   const towards = new THREE.Vector3(0, 0, 1);
   const n = new THREE.Vector3();
@@ -1587,7 +1653,8 @@ function makeFibres() {
       (seeded(i, 70 + shape) - 0.5) * 0.5));
     const count = FIBRE_COUNT / colour.length;
     const mesh = new THREE.InstancedMesh(
-      new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points), 24, 0.035, 4), solid(hex), count);
+      new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points), 24, 0.035, 4),
+      addRimLight(solid(hex), RIM.nucleus), count);
     for (let i = 0; i < count; i++) {
       const k = i * colour.length + shape;
       // Spread evenly over the disc, kept inside the envelope
@@ -1609,7 +1676,7 @@ function makeClumps() {
   for (let i = 0; i < position.count; i++) { // smooth shading: soft clumps, not faceted stones
     normal.setXYZ(i, position.getX(i), position.getY(i), position.getZ(i));
   }
-  const mesh = new THREE.InstancedMesh(geometry, solid(0x4b2a7c), CLUMP_COUNT);
+  const mesh = new THREE.InstancedMesh(geometry, addRimLight(solid(0x4b2a7c), RIM.nucleus), CLUMP_COUNT);
   const dummy = new THREE.Object3D();
   for (let i = 0; i < CLUMP_COUNT; i++) {
     const angle = (i / CLUMP_COUNT) * Math.PI * 2 + (seeded(i, 90) - 0.5) * 0.1;
@@ -1638,9 +1705,10 @@ function makeNucleolus() {
     n.multiplyScalar(lumps(n));
     position.setXYZ(i, n.x, n.y, n.z);
   }
-  const body = new THREE.Mesh(geometry, solid(0x5a1e8c, { emissive: 0x1c0630 }));
+  const body = new THREE.Mesh(geometry, addRimLight(solid(0x5a1e8c, { emissive: 0x1c0630 }), RIM.nucleus));
   body.position.copy(NUCLEOLUS);
-  const granules = new THREE.InstancedMesh(new THREE.OctahedronGeometry(0.055, 0), solid(0x9a58c8), GRANULE_COUNT);
+  const granules = new THREE.InstancedMesh(new THREE.OctahedronGeometry(0.055, 0),
+    addRimLight(solid(0x9a58c8), RIM.nucleus), GRANULE_COUNT);
   const dummy = new THREE.Object3D();
   for (let i = 0; i < GRANULE_COUNT; i++) {
     const y = 1 - (2 * i + 1) / GRANULE_COUNT, around = Math.sqrt(1 - y * y);
@@ -1674,7 +1742,8 @@ function makeShell() {
     geometry.setAttribute(name, new THREE.BufferAttribute(new Float32Array(SHELL_SPOKES * bands * 3), 3));
   }
   geometry.setIndex(index);
-  const mesh = new THREE.Mesh(geometry, solid(0x7c5cb8, { vertexColors: true, side: THREE.DoubleSide }));
+  const mesh = new THREE.Mesh(geometry,
+    addRimLight(solid(0x7c5cb8, { vertexColors: true, side: THREE.DoubleSide }), RIM.nucleus));
   mesh.frustumCulled = false; // it is reshaped as the pore opens
   return mesh;
 }
@@ -1938,12 +2007,12 @@ const epidermisLevel = {
 
     const body = new THREE.InstancedMesh(
       new THREE.SphereGeometry(1, 16, 10),
-      new THREE.MeshStandardMaterial({ roughness: 0.65 }),
+      addRimLight(new THREE.MeshStandardMaterial({ roughness: 0.65 }), RIM.epidermis),
       cells.length
     );
     const nuclei = new THREE.InstancedMesh(
       new THREE.SphereGeometry(1, 8, 6),
-      new THREE.MeshStandardMaterial({ color: 0x7a3a62, roughness: 0.6 }),
+      addRimLight(new THREE.MeshStandardMaterial({ color: 0x7a3a62, roughness: 0.6 }), RIM.nucleus),
       living.length
     );
     const dummy = new THREE.Object3D();
@@ -2193,7 +2262,7 @@ const dermisLevel = {
     }
     this.collagen = new THREE.InstancedMesh(
       new THREE.TubeGeometry(new THREE.CatmullRomCurve3(fibre), 96, 0.11, 6),
-      new THREE.MeshStandardMaterial({ color: 0xeaddc0, roughness: 0.75 }),
+      addRimLight(new THREE.MeshStandardMaterial({ color: 0xeaddc0, roughness: 0.75 }), RIM.dermis),
       COLLAGEN_COUNT
     );
     // Two crossing families, spread evenly up the view and kept behind the capillary and nerve
@@ -2208,11 +2277,11 @@ const dermisLevel = {
     }));
 
     const capillary = makeStrand(-2.2, wavyCurve(0.4, 1.1, 0.3, 1.7), 0.34,
-      new THREE.MeshStandardMaterial({ color: 0xc01c24, roughness: 0.35 }));
+      addRimLight(new THREE.MeshStandardMaterial({ color: 0xc01c24, roughness: 0.35 }), RIM.dermis));
     const nerve = makeStrand(2.2, wavyCurve(0.25, 1.6, 0.2, 2.3), 0.12,
-      new THREE.MeshStandardMaterial({
+      addRimLight(new THREE.MeshStandardMaterial({
         color: 0xc8dc40, roughness: 0.5, emissive: 0x8a9c18, emissiveIntensity: 0.35,
-      }));
+      }), RIM.dermis));
     this.lining = makeVesselLining();
     scene.add(this.lining); // placed by outgoingPose, so that it matches the Blood Vessel level's copy
 
