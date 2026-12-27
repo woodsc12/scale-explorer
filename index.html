@@ -9,7 +9,7 @@
 -->
 <meta http-equiv="Content-Security-Policy" content="
   default-src 'none';
-  script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://unpkg.com/three@0.158.0/ https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/;
+  script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://unpkg.com/three@0.158.0/ https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/ https://unpkg.com/tone@15.1.22/build/Tone.js;
   connect-src https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/ https://storage.googleapis.com/mediapipe-models/hand_landmarker/ 127.0.0.1:* localhost:*;
   style-src 'unsafe-inline';
   img-src data:;
@@ -36,12 +36,13 @@
   #level-name { font-size: 22px; font-weight: 500; }
   #level-scale { opacity: 0.7; }
   #max-zoom { height: 18px; opacity: 0; transition: opacity 0.8s; }
-  #input-toggle {
+  #input-toggle, #sound-toggle {
     position: fixed; right: 12px; bottom: 20px; padding: 8px 12px; cursor: pointer;
     font: 14px system-ui, sans-serif; color: #fff; background: rgba(0, 0, 0, 0.55);
     border: 1px solid rgba(255, 255, 255, 0.3); border-radius: 6px;
   }
-  #input-toggle:disabled { cursor: wait; opacity: 0.6; }
+  #sound-toggle { bottom: 64px; }
+  #input-toggle:disabled, #sound-toggle:disabled { cursor: wait; opacity: 0.6; }
   #toast {
     position: fixed; bottom: 96px; left: 50%; transform: translateX(-50%); padding: 8px 14px;
     font: 14px system-ui, sans-serif; color: #fff; background: rgba(0, 0, 0, 0.8);
@@ -63,6 +64,7 @@
   <div id="max-zoom">🔬 Maximum zoom</div>
 </div>
 <button id="input-toggle" type="button">🖐 Use Hands</button>
+<button id="sound-toggle" type="button" aria-label="Sound" aria-pressed="false">🔇</button>
 <div id="toast" role="status"></div>
 
 <!-- The bloom add-ons import "three" by name. This points it at the copy used everywhere else, so only one loads. -->
@@ -73,6 +75,7 @@
 <script type="module">
 import * as THREE from 'https://unpkg.com/three@0.158.0/build/three.module.js';
 import { LEVELS, buildSkinCanvases } from './world-human-body.js';
+import { Soundscape } from './audio.js';
 
 // ───────────────────────────── Config ─────────────────────────────
 const MAX_DELTA = 0.1;            // seconds; stops huge jumps after a background tab
@@ -259,6 +262,7 @@ class SceneManager {
   targetScale = TRANSITION_RESOLUTION;
   stillTime = 0;
   composer = null; // set by enableBloom(); without it, everything is drawn straight to the screen
+  weight = 0;      // share of the upper level in the last image drawn; the sound follows it
 
   constructor(levels) {
     this.levels = new Map(levels.map((level) => [level.id, level]));
@@ -435,6 +439,7 @@ class SceneManager {
 
     if (!upper) {
       this.stillTime = 0;
+      this.weight = 0;
       this.renderLevel(lower, (lower.outgoingPose ?? outgoingPose)(0), null);
       return;
     }
@@ -446,6 +451,7 @@ class SceneManager {
       this.sizeTargets();
     }
     const weight = (upper.blendWeight ?? incomingWeight)(progress); // share of the upper level in the image
+    this.weight = weight;
     // A level with no share is not drawn. Its target keeps an old picture, which the blend multiplies by zero.
     if (weight < 1) {
       const aim = THREE.MathUtils.smoothstep(progress, DEAD_ZONE, 0.5);
@@ -569,6 +575,37 @@ toggle.addEventListener('click', () => {
   else enableHands();
 });
 
+// ─────────────────────────────── Sound ────────────────────────────
+// Starts muted. audio.js fetches Tone.js on the first click, which is also what lets the browser play audio.
+const soundscape = new Soundscape();
+const soundToggle = document.getElementById('sound-toggle');
+
+soundToggle.addEventListener('click', async () => {
+  soundToggle.blur();
+  soundToggle.disabled = true;
+  try {
+    await soundscape.setOn(!soundscape.on);
+  } catch (error) {
+    console.warn('Sound could not start:', error);
+    showToast('Sound could not start');
+  }
+  soundToggle.textContent = soundscape.on ? '🔊' : '🔇';
+  soundToggle.setAttribute('aria-pressed', String(soundscape.on));
+  soundToggle.disabled = false;
+});
+
+// A sound fault must never stop the picture, so it switches the sound off and carries on.
+function updateSound(delta) {
+  try {
+    soundscape.update(zoom.currentId, zoom.targetId, sceneManager.weight, delta);
+  } catch (error) {
+    console.warn('Sound stopped:', error);
+    soundscape.setOn(false);
+    soundToggle.textContent = '🔇';
+    soundToggle.setAttribute('aria-pressed', 'false');
+  }
+}
+
 function monitorInput(rawDelta) {
   if (rawDelta < 0.5) {
     fpsFrames += 1;
@@ -596,6 +633,7 @@ function animate(time) {
   const { zoomIntent } = input.read(delta);
   zoom.consume(zoomIntent, delta);
   sceneManager.frame(zoom.currentId, zoom.targetId, zoom.transitionProgress, delta, zoomIntent);
+  updateSound(delta);
   ui.update(zoom, rawDelta);
   monitorInput(rawDelta);
   perf?.frame(rawDelta, zoom, hands !== null);
