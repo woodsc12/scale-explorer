@@ -5,6 +5,17 @@ import * as THREE from 'https://unpkg.com/three@0.158.0/build/three.module.js';
 const DETAIL_FADE = 0.5;          // seconds for the skin detail to fade in
 
 const clamp = THREE.MathUtils.clamp;
+
+// Camera zoom for a screen of this shape (width ÷ height). Tall screens are zoomed out, to show more of each
+// level's width; square and wide ones are left alone. Below 0.75 the Dermis membrane would no longer fill the
+// height of the view on the way in.
+export const viewZoom = (aspect) => clamp(aspect, 0.75, 1);
+
+// From the middle of the screen to its corner, in half view heights of an unzoomed camera
+function cornerReach() {
+  const aspect = window.innerWidth / window.innerHeight;
+  return Math.hypot(1, aspect) / viewZoom(aspect);
+}
 const rand = THREE.MathUtils.randFloat;
 const randSpread = THREE.MathUtils.randFloatSpread;
 
@@ -919,7 +930,7 @@ const bloodLevel = {
   // Coming in: the wall takes over the screen, then opens in the middle onto the flowing blood.
   incomingPose(progress) {
     const size = liningSize(progress);
-    const corner = 8 * Math.tan(THREE.MathUtils.degToRad(25)) * Math.hypot(1, window.innerWidth / window.innerHeight);
+    const corner = 8 * Math.tan(THREE.MathUtils.degToRad(25)) * cornerReach();
     const opening = clamp((progress - 0.62) / 0.33, 0, 1);
     const { uniforms } = this.lining.material;
     uniforms.opacity.value = 1;
@@ -1818,7 +1829,7 @@ const TEXT_PIXELS = 84;           // height of the level name, scale and end mes
 const EDGE_PIXELS = 8;
 function fitSection() {
   const width = window.innerWidth || 1, height = window.innerHeight || 1;
-  const unitsPerPixel = (2 * 8 * VIEW_HALF) / height; // at z = 0, seen by the resting camera
+  const unitsPerPixel = (2 * 8 * VIEW_HALF) / (height * viewZoom(width / height)); // at z = 0, resting camera
   const room = Math.min(height - TEXT_PIXELS - EDGE_PIXELS, width - 2 * EDGE_PIXELS);
   return {
     scale: clamp((room * unitsPerPixel) / (2 * SECTION_REACH), 0.1, 1),
@@ -2148,7 +2159,7 @@ const epidermisLevel = {
   incomingPose(progress) {
     const size = TARGET_RADIUS * cellScale(progress);
     const halfHeight = VIEW_HALF_HEIGHT; // of the view, at the depth of the cell
-    const corner = halfHeight * Math.hypot(1, window.innerWidth / window.innerHeight);
+    const corner = halfHeight * cornerReach();
     const opening = clamp((progress - 0.62) / 0.33, 0, 1);
     this.passage.visible = opening < 1;
     this.passage.scale.setScalar(size);
@@ -2372,7 +2383,7 @@ const dermisLevel = {
   // Coming in: the membrane takes over the screen, then opens in the middle and we pass through.
   incomingPose(progress) {
     const scale = membraneScale(progress);
-    const corner = 8 * Math.tan(THREE.MathUtils.degToRad(25)) * Math.hypot(1, window.innerWidth / window.innerHeight);
+    const corner = 8 * Math.tan(THREE.MathUtils.degToRad(25)) * cornerReach();
     const opening = clamp((progress - 0.62) / 0.33, 0, 1);
     const { uniforms } = this.membrane.material;
     uniforms.opacity.value = 1;

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <!--
   Content Security Policy: an allowlist of where this page may load from and connect to.
   'unsafe-inline' covers the inline <script>/<style>; 'wasm-unsafe-eval' lets MediaPipe compile WebAssembly.
@@ -20,15 +20,17 @@
 <title>Scale Explorer</title>
 <link rel="icon" href="data:,">
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
-  canvas { display: block; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; overscroll-behavior: none; }
+  canvas { display: block; touch-action: none; } /* a finger drag must not scroll or zoom the page */
+  /* env(safe-area-inset-*) keeps controls clear of notches and rounded corners; it is 0 elsewhere */
   #fps {
-    position: fixed; top: 8px; left: 8px; padding: 4px 8px;
+    position: fixed; top: calc(8px + env(safe-area-inset-top)); left: calc(8px + env(safe-area-inset-left));
+    padding: 4px 8px;
     font: 12px monospace; color: #fff; background: rgba(0, 0, 0, 0.5);
     pointer-events: none;
   }
   #hud {
-    position: fixed; bottom: 10px; left: 0; right: 0; text-align: center;
+    position: fixed; bottom: calc(10px + env(safe-area-inset-bottom)); left: 0; right: 0; text-align: center;
     font: 13px system-ui, sans-serif; color: #fff;
     text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
     pointer-events: none;
@@ -37,11 +39,11 @@
   #level-scale { opacity: 0.7; }
   #max-zoom { height: 18px; opacity: 0; transition: opacity 0.8s; }
   #input-toggle, #sound-toggle {
-    position: fixed; right: 12px; bottom: 20px; padding: 8px 12px; cursor: pointer;
+    position: fixed; right: calc(12px + env(safe-area-inset-right)); bottom: calc(20px + env(safe-area-inset-bottom)); padding: 8px 12px; cursor: pointer;
     font: 14px system-ui, sans-serif; color: #fff; background: rgba(0, 0, 0, 0.55);
     border: 1px solid rgba(255, 255, 255, 0.3); border-radius: 6px;
   }
-  #sound-toggle { bottom: 64px; }
+  #sound-toggle { bottom: calc(64px + env(safe-area-inset-bottom)); }
   #input-toggle:disabled, #sound-toggle:disabled { cursor: wait; opacity: 0.6; }
   #toast {
     position: fixed; bottom: 96px; left: 50%; transform: translateX(-50%); padding: 8px 14px;
@@ -49,11 +51,16 @@
     border-radius: 6px; pointer-events: none; opacity: 0; transition: opacity 0.3s;
   }
   #hands-status {
-    position: fixed; top: 8px; right: 8px; width: 150px; padding: 6px 8px;
+    position: fixed; top: calc(8px + env(safe-area-inset-top)); right: calc(8px + env(safe-area-inset-right)); width: 150px; padding: 6px 8px;
     font: 13px system-ui, sans-serif; background: rgba(0, 0, 0, 0.55); pointer-events: none;
   }
   #hands-status .track { position: relative; height: 3px; margin-top: 6px; background: rgba(255, 255, 255, 0.25); }
   #hands-status .fill { position: absolute; top: 0; height: 100%; background: #fff; }
+  /* Narrow screens: the level name and messages move up, clear of the buttons */
+  @media (max-width: 600px) {
+    #hud { bottom: calc(112px + env(safe-area-inset-bottom)); }
+    #toast { bottom: calc(196px + env(safe-area-inset-bottom)); width: max-content; max-width: 80%; }
+  }
 </style>
 </head>
 <body>
@@ -74,7 +81,7 @@
 
 <script type="module">
 import * as THREE from 'https://unpkg.com/three@0.158.0/build/three.module.js';
-import { LEVELS, buildSkinCanvases } from './world-human-body.js';
+import { LEVELS, buildSkinCanvases, viewZoom } from './world-human-body.js';
 import { Soundscape } from './audio.js';
 
 // ───────────────────────────── Config ─────────────────────────────
@@ -407,6 +414,7 @@ class SceneManager {
     const aspect = window.innerWidth / window.innerHeight;
     if (camera.aspect !== aspect) {
       camera.aspect = aspect;
+      camera.zoom = viewZoom(aspect); // below 1 on tall screens, so that less is cut off at the sides
       camera.updateProjectionMatrix();
     }
     camera.position.z = pose.cameraZ;
