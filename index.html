@@ -38,13 +38,24 @@
   #level-name { font-size: 22px; font-weight: 500; }
   #level-scale { opacity: 0.7; }
   #max-zoom { height: 18px; opacity: 0; transition: opacity 0.8s; }
-  #input-toggle, #sound-toggle {
+  #input-toggle, #sound-toggle, #zoom-controls button {
     position: fixed; right: calc(12px + env(safe-area-inset-right)); bottom: calc(20px + env(safe-area-inset-bottom)); padding: 8px 12px; cursor: pointer;
     font: 14px system-ui, sans-serif; color: #fff; background: rgba(0, 0, 0, 0.55);
     border: 1px solid rgba(255, 255, 255, 0.3); border-radius: 6px;
   }
   #sound-toggle { bottom: calc(64px + env(safe-area-inset-bottom)); }
   #input-toggle:disabled, #sound-toggle:disabled { cursor: wait; opacity: 0.6; }
+  /* Touch devices only; the script removes the hidden attribute */
+  #zoom-controls {
+    position: fixed; left: calc(12px + env(safe-area-inset-left)); bottom: calc(20px + env(safe-area-inset-bottom));
+    display: flex; gap: 10px;
+  }
+  #zoom-controls[hidden] { display: none; }
+  #zoom-controls button {
+    position: static; width: 52px; height: 52px; padding: 0; font-size: 28px; line-height: 1;
+    touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  }
+  #zoom-controls button.held { background: rgba(255, 255, 255, 0.3); }
   #toast {
     position: fixed; bottom: 96px; left: 50%; transform: translateX(-50%); padding: 8px 14px;
     font: 14px system-ui, sans-serif; color: #fff; background: rgba(0, 0, 0, 0.8);
@@ -72,6 +83,10 @@
 </div>
 <button id="input-toggle" type="button">🖐 Use Hands</button>
 <button id="sound-toggle" type="button" aria-label="Sound" aria-pressed="false">🔇</button>
+<div id="zoom-controls" hidden>
+  <button type="button" data-zoom="-1" aria-label="Zoom out">−</button>
+  <button type="button" data-zoom="1" aria-label="Zoom in">+</button>
+</div>
 <div id="toast" role="status"></div>
 
 <!-- The bloom add-ons import "three" by name. This points it at the copy used everywhere else, so only one loads. -->
@@ -101,6 +116,9 @@ const INCOMING_SCALE = 0.2;       // inner level grows 0.2x → 1x
 const TRANSITION_RESOLUTION = 0.5; // render target size relative to the canvas, while moving
 const SHARPEN_AFTER = 0.3;        // seconds without input before a held blend goes full size
 const MAX_CANVAS_PIXELS = 1.75e6; // most pixels drawn per frame; a larger window is drawn smaller and stretched
+const BUTTON_SPEED = 0.35;        // zoomIntent while a zoom button is held: about 1.1 s per level
+const BUTTON_EASE = 0.1;          // seconds; time constant for speeding up and slowing down
+const TAP_SECONDS = 0.15;         // a shorter press still zooms this long
 const BLOOM = { strength: 0.4, radius: 0.6, threshold: 0.7 }; // threshold: brightness, before screen colour conversion
 const ADDONS = 'https://unpkg.com/three@0.158.0/examples/jsm/postprocessing/';
 
@@ -140,6 +158,66 @@ class ScrollAdapter {
 
   destroy() {
     window.removeEventListener('wheel', this.onWheel);
+  }
+}
+
+// ──────────────────────────── ZoomButtons ─────────────────────────
+// Press-and-hold + and − buttons. They work beside whichever adapter is active, and override it while held.
+class ZoomButtons {
+  presses = new Map(); // button → direction, while it is held
+  direction = 0;       // of the latest press
+  tapLeft = 0;         // seconds still owed to a short press
+  value = 0;           // eased zoomIntent
+
+  constructor(container) {
+    container.hidden = false;
+    for (const button of container.querySelectorAll('button')) {
+      const press = () => {
+        this.direction = Number(button.dataset.zoom);
+        this.presses.set(button, this.direction);
+        this.tapLeft = TAP_SECONDS;
+        button.classList.add('held');
+      };
+      const release = () => this.release(button);
+      button.addEventListener('pointerdown', (event) => { if (event.button === 0) press(); });
+      button.addEventListener('pointerup', release);
+      button.addEventListener('pointercancel', release);
+      button.addEventListener('pointerleave', release);
+      // A finger stays "captured" by the button it started on, so sliding off has to be checked by position
+      button.addEventListener('pointermove', (event) => {
+        const box = button.getBoundingClientRect();
+        if (event.clientX < box.left || event.clientX > box.right
+            || event.clientY < box.top || event.clientY > box.bottom) release();
+      });
+      button.addEventListener('keydown', (event) => {
+        if ((event.key === 'Enter' || event.key === ' ') && !event.repeat) press();
+      });
+      button.addEventListener('keyup', release);
+      button.addEventListener('blur', release);
+      button.addEventListener('contextmenu', (event) => event.preventDefault()); // long press
+    }
+    // Never leave the zoom running when the release can no longer arrive
+    const releaseAll = () => {
+      for (const button of [...this.presses.keys()]) this.release(button);
+      this.tapLeft = 0;
+    };
+    window.addEventListener('blur', releaseAll);
+    document.addEventListener('visibilitychange', releaseAll);
+  }
+
+  release(button) {
+    this.presses.delete(button);
+    button.classList.remove('held');
+  }
+
+  read(delta) {
+    const active = this.presses.size > 0 || this.tapLeft > 0;
+    this.tapLeft = Math.max(0, this.tapLeft - delta);
+    const target = active ? this.direction * BUTTON_SPEED : 0;
+    if (target * this.value < 0) this.value = 0; // reversal is immediate, as with the wheel
+    this.value += (target - this.value) * (1 - Math.exp(-delta / BUTTON_EASE));
+    if (target === 0 && Math.abs(this.value) < 0.01) this.value = 0;
+    return this.value;
   }
 }
 
@@ -520,6 +598,12 @@ if (new URLSearchParams(location.search).get('bloom') === '1') {
   await sceneManager.enableBloom().catch((error) => console.warn('Bloom could not start:', error));
 }
 
+// Phones and tablets get zoom buttons. A touchscreen laptop does not: its main pointer is a mouse or trackpad.
+const isTouchDevice = navigator.maxTouchPoints > 0 && window.matchMedia('(pointer: coarse)').matches
+  && Math.min(window.screen.width, window.screen.height) <= 1100;
+const zoomButtons = isTouchDevice ? new ZoomButtons(document.getElementById('zoom-controls')) : null;
+const manualInput = isTouchDevice ? 'buttons' : 'scroll'; // what zooms when hand tracking is off
+
 // ──────────────────────────── Input switching ─────────────────────
 // hands-adapter.js is loaded on first use, so scroll mode never depends on it.
 const toggle = document.getElementById('input-toggle');
@@ -545,14 +629,14 @@ async function enableHands() {
   try {
     const module = await import('./hands-adapter.js');
     adapter = new module.HandsAdapter({
-      onLost: () => disableHands('Camera disconnected. Switching to scroll.'),
+      onLost: () => disableHands(`Camera disconnected. Switching to ${manualInput}.`),
     });
     await adapter.init();
     input.use(adapter);
     perf?.attach(adapter);
     const gated = perf ? perf.dryRun() : adapter; // in test mode the FPS gate only logs
     hands = { adapter, status: new module.HandsStatus(), gate: new module.FpsGate(gated, baseline) };
-    toggle.textContent = '🖱 Use Scroll';
+    toggle.textContent = isTouchDevice ? '👆 Use Buttons' : '🖱 Use Scroll';
   } catch (error) {
     adapter?.destroy();
     toggle.textContent = '🖐 Use Hands';
@@ -627,7 +711,7 @@ function monitorInput(rawDelta) {
   hands.status.update(hands.adapter.getStatus());
   if (hands.gate.update(rawDelta) === 'give-up') {
     if (perf) perf.gateNote('would switch to scroll');
-    else disableHands('Hand tracking too slow on this device. Switching to scroll.');
+    else disableHands(`Hand tracking too slow on this device. Switching to ${manualInput}.`);
   }
 }
 
@@ -638,7 +722,8 @@ function animate(time) {
   previousTime = time;
   const delta = Math.min(rawDelta, MAX_DELTA);
 
-  const { zoomIntent } = input.read(delta);
+  const adapterIntent = input.read(delta).zoomIntent; // always read, so that hand tracking keeps running
+  const zoomIntent = zoomButtons?.read(delta) || adapterIntent;
   zoom.consume(zoomIntent, delta);
   sceneManager.frame(zoom.currentId, zoom.targetId, zoom.transitionProgress, delta, zoomIntent);
   updateSound(delta);
