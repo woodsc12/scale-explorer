@@ -21,10 +21,11 @@
 <link rel="icon" href="data:,">
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #000; overscroll-behavior: none; }
-  canvas { display: block; touch-action: none; } /* a finger drag must not scroll or zoom the page */
+  canvas { display: block; touch-action: none; transition: opacity 0.6s; } /* a finger drag must not scroll or zoom the page */
+  body.leaving-world canvas { opacity: 0; }
   /* env(safe-area-inset-*) keeps controls clear of notches and rounded corners; it is 0 elsewhere */
   #fps {
-    position: fixed; top: calc(8px + env(safe-area-inset-top)); left: calc(8px + env(safe-area-inset-left));
+    position: fixed; top: calc(56px + env(safe-area-inset-top)); left: calc(8px + env(safe-area-inset-left)); /* below the back button */
     padding: 4px 8px;
     font: 12px monospace; color: #fff; background: rgba(0, 0, 0, 0.5);
     pointer-events: none;
@@ -62,7 +63,7 @@
     border-radius: 6px; pointer-events: none; opacity: 0; transition: opacity 0.3s;
   }
   #hands-status {
-    position: fixed; top: calc(8px + env(safe-area-inset-top)); right: calc(8px + env(safe-area-inset-right)); width: 150px; padding: 6px 8px;
+    position: fixed; top: calc(100px + env(safe-area-inset-top)); right: calc(8px + env(safe-area-inset-right)); width: 150px; padding: 6px 8px; /* below the camera circle */
     font: 13px system-ui, sans-serif; background: rgba(0, 0, 0, 0.55); pointer-events: none;
   }
   #hands-status .track { position: relative; height: 3px; margin-top: 6px; background: rgba(255, 255, 255, 0.25); }
@@ -72,9 +73,79 @@
     #hud { bottom: calc(112px + env(safe-area-inset-bottom)); }
     #toast { bottom: calc(196px + env(safe-area-inset-bottom)); width: max-content; max-width: 80%; }
   }
+
+  /* ── Landing screen and camera ── */
+  /* The zoom view's controls stay out of sight until a world has been chosen */
+  body.landing-open :is(#fps, #hud, #input-toggle, #sound-toggle, #zoom-controls, #toast) { visibility: hidden; }
+  [hidden] { display: none !important; }
+  #landing {
+    position: fixed; inset: 0; z-index: 11; display: flex; flex-direction: column; justify-content: space-between;
+    padding: calc(7vh + env(safe-area-inset-top)) 0 calc(24px + env(safe-area-inset-bottom));
+    font-family: system-ui, sans-serif; color: #fff; text-align: center; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.8);
+    background: #0b0d14; transition: opacity 0.6s;
+  }
+  #landing.live { background: linear-gradient(rgba(0, 0, 0, 0.55), transparent 35%, transparent 55%, rgba(0, 0, 0, 0.65)); }
+  #landing.leaving { opacity: 0; pointer-events: none; }
+  #landing h1 { margin: 0 0 6px; font-size: clamp(30px, 8vw, 52px); font-weight: 600; }
+  #landing p { margin: 0; font-size: 15px; opacity: 0.8; }
+  #landing #camera-note { margin-top: 18px; color: #ffc46b; opacity: 1; }
+  /* overflow: clip, so that focusing a card off to the side cannot scroll the row */
+  #carousel {
+    position: relative; height: 180px; overflow: clip; touch-action: none; cursor: grab;
+    user-select: none; -webkit-user-select: none;
+  }
+  .card {
+    position: absolute; top: 15px; left: 50%; width: min(220px, 58vw); height: 150px; padding: 12px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+    font: 600 18px system-ui, sans-serif; color: #fff; background: rgba(20, 24, 38, 0.82);
+    border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 16px; cursor: pointer;
+    transition: transform 0.3s, opacity 0.3s, box-shadow 0.3s, border-color 0.3s;
+  }
+  #carousel.dragging { cursor: grabbing; }
+  #carousel.dragging .card { transition: none; }
+  .card .icon { font-size: 44px; line-height: 1; }
+  .card.selected { border-color: rgba(140, 200, 255, 0.9); box-shadow: 0 0 14px rgba(110, 180, 255, 0.6); }
+  .card[aria-disabled="true"] { cursor: default; color: #aaa; }
+  .card[aria-disabled="true"] .icon { filter: grayscale(1) brightness(0.7); }
+  .badge {
+    padding: 2px 8px; font-size: 11px; font-weight: 500; text-transform: uppercase;
+    background: rgba(255, 255, 255, 0.16); border-radius: 10px;
+  }
+  #dots { display: flex; justify-content: center; gap: 8px; margin-top: 8px; }
+  #dots span { width: 8px; height: 8px; border-radius: 50%; background: rgba(255, 255, 255, 0.3); }
+  #dots span.on { background: #fff; }
+
+  /* One camera element: full screen on the landing page, then a circle in the top-right corner */
+  #camera {
+    position: fixed; top: 0; right: 0; width: 100%; height: 100%; z-index: 10;
+    transition: top 0.9s, right 0.9s, width 0.9s, height 0.9s;
+  }
+  #camera-view { width: 100%; height: 100%; overflow: hidden; border-radius: 0; transition: border-radius 0.9s; }
+  #camera video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); } /* mirrored */
+  #back, #camera-open, #camera-toggle {
+    width: 40px; height: 40px; padding: 0; font: 18px/1 system-ui, sans-serif; color: #fff; background: rgba(0, 0, 0, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.3); border-radius: 50%; cursor: pointer;
+  }
+  #back { position: fixed; top: calc(8px + env(safe-area-inset-top)); left: calc(8px + env(safe-area-inset-left)); z-index: 9; }
+  #camera-toggle { position: absolute; top: calc(8px + env(safe-area-inset-top)); right: calc(8px + env(safe-area-inset-right)); }
+  #camera-toggle[aria-pressed="false"]::after { /* slash: the camera is off */
+    content: ''; position: absolute; left: 8px; right: 8px; top: 50%; border-top: 2px solid #fff; transform: rotate(-45deg);
+  }
+  #camera.pip, #camera-open {
+    top: calc(8px + env(safe-area-inset-top)); right: calc(8px + env(safe-area-inset-right));
+  }
+  #camera.pip { width: 80px; height: 80px; }
+  #camera.pip #camera-view { border-radius: 50%; box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.6); }
+  #camera.dive video { animation: dive 0.9s; }
+  @keyframes dive { 50% { transform: scaleX(-1) scale(1.3); opacity: 0.55; } }
+  #camera-close {
+    position: absolute; top: -4px; right: -4px; width: 28px; height: 28px; padding: 0; font: 16px/1 system-ui, sans-serif;
+    color: #fff; background: rgba(0, 0, 0, 0.65); border: 1px solid rgba(255, 255, 255, 0.4); border-radius: 50%; cursor: pointer;
+  }
+  #camera-open { position: fixed; z-index: 10; }
 </style>
 </head>
-<body>
+<body class="landing-open">
 <div id="fps">-- FPS</div>
 <div id="hud">
   <div id="level-name"></div>
@@ -88,6 +159,29 @@
   <button type="button" data-zoom="1" aria-label="Zoom in">+</button>
 </div>
 <div id="toast" role="status"></div>
+
+<div id="camera" hidden>
+  <div id="camera-view"><video autoplay muted playsinline></video></div>
+  <button id="camera-close" type="button" aria-label="Turn camera preview off" hidden>×</button>
+</div>
+<button id="camera-open" type="button" aria-label="Turn camera on" hidden>📷</button>
+<button id="back" type="button" aria-label="Back to worlds" hidden>←</button>
+<div id="landing">
+  <button id="camera-toggle" type="button" aria-label="Camera" aria-pressed="false">📷</button>
+  <header>
+    <h1>Scale Explorer</h1>
+    <p>Swipe to choose · tap to begin</p>
+    <p id="camera-note" role="status" hidden>Camera access needed</p>
+  </header>
+  <div>
+    <div id="carousel">
+      <button class="card" type="button"><span class="icon">🧬</span>Human Body</button>
+      <button class="card" type="button" aria-disabled="true"><span class="icon">🪐</span>Deep Space<span class="badge">Coming Soon</span></button>
+      <button class="card" type="button" aria-disabled="true"><span class="icon">💾</span>Computer Chip<span class="badge">Coming Soon</span></button>
+    </div>
+    <div id="dots" aria-hidden="true"><span></span><span></span><span></span></div>
+  </div>
+</div>
 
 <!-- The bloom add-ons import "three" by name. This points it at the copy used everywhere else, so only one loads. -->
 <script type="importmap">
@@ -197,13 +291,14 @@ class ZoomButtons {
       button.addEventListener('contextmenu', (event) => event.preventDefault()); // long press
     }
     // Never leave the zoom running when the release can no longer arrive
-    const releaseAll = () => {
-      for (const button of [...this.presses.keys()]) this.release(button);
-      this.tapLeft = 0;
-    };
-    window.addEventListener('blur', releaseAll);
-    document.addEventListener('visibilitychange', releaseAll);
+    window.addEventListener('blur', this.releaseAll);
+    document.addEventListener('visibilitychange', this.releaseAll);
   }
+
+  releaseAll = () => {
+    for (const button of [...this.presses.keys()]) this.release(button);
+    this.tapLeft = 0;
+  };
 
   release(button) {
     this.presses.delete(button);
@@ -252,6 +347,17 @@ class ZoomController {
     this.levels = new Map(levels.map((level) => [level.id, level]));
     this.parentOf = new Map(levels.filter((level) => level.child).map((level) => [level.child, level.id]));
     this.currentId = levels[0].id;
+  }
+
+  // Back to the first level, at rest
+  reset() {
+    this.currentId = this.levels.keys().next().value;
+    this.targetId = null;
+    this.transitionProgress = 0;
+    this.state = 'IDLE';
+    this.quietTime = 0;
+    this.decay = null;
+    this.hitLimit = false;
   }
 
   consume(zoomIntent, delta) {
@@ -609,6 +715,8 @@ const manualInput = isTouchDevice ? 'buttons' : 'scroll'; // what zooms when han
 const toggle = document.getElementById('input-toggle');
 const toast = document.getElementById('toast');
 let hands = null;       // { adapter, status, gate } while hand tracking is active
+let startingAdapter = null; // an adapter that is still loading
+let handsRun = 0;       // Back bumps it, so that a load still in progress is thrown away
 let recentFps = 60;     // frame rate over the last second; the FPS gate's baseline
 let fpsFrames = 0;
 let fpsTime = 0;
@@ -623,15 +731,25 @@ function showToast(message) {
 
 async function enableHands() {
   const baseline = recentFps;
+  const run = ++handsRun;
   toggle.disabled = true;
   toggle.textContent = 'Starting camera…';
   let adapter = null;
   try {
     const module = await import('./hands-adapter.js');
+    await cameraPending; // if the preview's request is still open, share its answer rather than asking twice
+    if (run !== handsRun) return;
     adapter = new module.HandsAdapter({
+      stream: cameraStream?.clone(), // a copy, so that stopping one camera user leaves the other running
       onLost: () => disableHands(`Camera disconnected. Switching to ${manualInput}.`),
     });
+    startingAdapter = adapter;
     await adapter.init();
+    if (run !== handsRun) {
+      adapter.destroy();
+      return;
+    }
+    startingAdapter = null;
     input.use(adapter);
     perf?.attach(adapter);
     const gated = perf ? perf.dryRun() : adapter; // in test mode the FPS gate only logs
@@ -639,6 +757,8 @@ async function enableHands() {
     toggle.textContent = isTouchDevice ? '👆 Use Buttons' : '🖱 Use Scroll';
   } catch (error) {
     adapter?.destroy();
+    if (run !== handsRun) return;
+    startingAdapter = null;
     toggle.textContent = '🖐 Use Hands';
     if (error.name === 'NotAllowedError') {
       showToast('Camera access needed for hand tracking');
@@ -661,6 +781,16 @@ function disableHands(message) {
   if (message) showToast(message);
 }
 
+// Turns hand tracking off, whether it is running or still loading
+function cancelHands() {
+  handsRun += 1;
+  startingAdapter?.stream?.getTracks().forEach((track) => track.stop()); // camera off now, not when loading ends
+  startingAdapter = null;
+  disableHands();
+  toggle.textContent = '🖐 Use Hands';
+  toggle.disabled = false;
+}
+
 toggle.addEventListener('click', () => {
   toggle.blur();
   if (hands) disableHands();
@@ -675,8 +805,10 @@ const soundToggle = document.getElementById('sound-toggle');
 soundToggle.addEventListener('click', async () => {
   soundToggle.blur();
   soundToggle.disabled = true;
+  const run = worldRun;
   try {
     await soundscape.setOn(!soundscape.on);
+    if (run !== worldRun) await soundscape.setOn(false); // left for the landing screen while it was loading
   } catch (error) {
     console.warn('Sound could not start:', error);
     showToast('Sound could not start');
@@ -697,6 +829,241 @@ function updateSound(delta) {
     soundToggle.setAttribute('aria-pressed', 'false');
   }
 }
+
+// ─────────────────────────────── Camera ───────────────────────────
+// The preview's picture stays in this page: it is shown in a <video> and never recorded or sent anywhere.
+const cameraBox = document.getElementById('camera');
+const video = cameraBox.querySelector('video');
+const cameraClose = document.getElementById('camera-close');
+const cameraOpen = document.getElementById('camera-open');
+const cameraNote = document.getElementById('camera-note');
+const cameraToggle = document.getElementById('camera-toggle');
+const backButton = document.getElementById('back');
+const landing = document.getElementById('landing');
+const SMALL_VIDEO = { width: { ideal: 640 }, height: { ideal: 480 } }; // enough for the circle, and cheaper
+const LARGE_VIDEO = { width: { ideal: 1280 }, height: { ideal: 720 } }; // full screen on the landing page
+let wantCamera = false;       // the landing screen's on/off choice. Off until asked for
+let cameraStream = null;
+let cameraPending = null;     // settles when the current request has been answered
+let cameraRequesting = false;
+let cameraRequest = 0;        // turning the camera off bumps it, so that a late answer is thrown away
+let chosen = false;           // a world has been picked
+let exploring = false;        // and the transition into it has finished
+
+function showCamera() {
+  cameraBox.hidden = !cameraStream;
+  cameraClose.hidden = !exploring;
+  cameraOpen.hidden = !(exploring && !cameraStream);
+  cameraToggle.setAttribute('aria-pressed', String(wantCamera));
+  landing.classList.toggle('live', Boolean(cameraStream));
+}
+
+// Only ever called from a tap, or to restore a choice made with one
+function startCamera() {
+  const request = ++cameraRequest;
+  cameraRequesting = true;
+  cameraNote.hidden = true;
+  cameraPending = (async () => {
+    try {
+      // While hands are on, copy their camera: a second request can freeze the first one (iPhone Safari)
+      const stream = (hands?.adapter ?? startingAdapter)?.stream?.clone()
+        ?? await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user', ...(chosen ? SMALL_VIDEO : LARGE_VIDEO) },
+          audio: false,
+        });
+      if (request !== cameraRequest) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      cameraStream = stream;
+      const [track] = stream.getVideoTracks();
+      track.addEventListener('ended', () => { // unplugged, or permission withdrawn
+        if (cameraStream !== stream) return;
+        if (!chosen) wantCamera = false;
+        stopCamera();
+      });
+      track.applyConstraints(chosen ? SMALL_VIDEO : LARGE_VIDEO).catch(() => {}); // the view may have changed
+      video.srcObject = stream;
+      video.play().catch((error) => console.warn('Camera preview could not play:', error));
+    } catch (error) {
+      if (request !== cameraRequest) return;
+      // Refused, no camera, or not a secure page (mediaDevices only exists on https:// and localhost)
+      console.warn('Camera unavailable:', error);
+      if (chosen) {
+        showToast('Camera access needed');
+      } else {
+        wantCamera = false;
+        cameraNote.hidden = false;
+      }
+    }
+    cameraRequesting = false;
+    showCamera();
+  })();
+}
+
+// Stops the camera itself, not only the picture. Hand tracking holds its own copy and keeps running.
+function stopCamera() {
+  cameraRequest += 1;
+  cameraRequesting = false;
+  cameraPending = null;
+  cameraStream?.getTracks().forEach((track) => track.stop());
+  cameraStream = video.srcObject = null;
+  showCamera();
+}
+
+cameraToggle.addEventListener('click', () => {
+  wantCamera = !wantCamera;
+  cameraNote.hidden = true;
+  if (wantCamera) startCamera();
+  else stopCamera();
+  showCamera();
+});
+// The zoom view's controls. They leave the landing screen's choice alone
+cameraClose.addEventListener('click', stopCamera);
+cameraOpen.addEventListener('click', () => {
+  cameraOpen.blur();
+  if (!cameraRequesting) startCamera();
+});
+
+// ────────────────────────────── Carousel ──────────────────────────
+const carousel = document.getElementById('carousel');
+const cards = [...carousel.querySelectorAll('.card')];
+const dots = [...document.querySelectorAll('#dots span')];
+const CARD_SPACING = 1.05;   // distance between card centres, in card widths
+const DRAG_START = 8;        // pixels; less than this is a tap
+const SWIPE_MIN = 40;        // pixels; a drag this long moves at least one card
+let centred = 0;
+let drag = null;             // { id, x, moved } while a pointer is down on the row
+let swiped = false;          // swallows the click that can follow a drag
+
+// shift: how far the row has been dragged, in cards
+function layoutCards(shift = 0) {
+  cards.forEach((card, i) => {
+    const offset = i - centred + shift;
+    const near = Math.max(0, 1 - Math.abs(offset)); // 1 in the middle, 0 a card or more away
+    card.style.transform = `translateX(${-50 + offset * CARD_SPACING * 100}%) scale(${0.82 + 0.18 * near})`;
+    card.style.opacity = 0.5 + 0.5 * near;
+    card.classList.toggle('selected', i === centred);
+    dots[i].classList.toggle('on', i === centred);
+  });
+}
+
+function centre(i) {
+  centred = clamp(i, 0, cards.length - 1);
+  layoutCards();
+}
+
+function endDrag(event) {
+  if (!drag || event.pointerId !== drag.id) return;
+  const { x, moved } = drag;
+  drag = null;
+  carousel.classList.remove('dragging');
+  if (!moved) return;
+  swiped = true;
+  const distance = event.type === 'pointercancel' ? 0 : event.clientX - x;
+  let steps = Math.round(distance / (cards[0].offsetWidth * CARD_SPACING));
+  if (steps === 0 && Math.abs(distance) >= SWIPE_MIN) steps = Math.sign(distance);
+  centre(centred - steps);
+}
+
+carousel.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0 || drag) return;
+  swiped = false;
+  drag = { id: event.pointerId, x: event.clientX, moved: false };
+});
+carousel.addEventListener('pointermove', (event) => {
+  if (!drag || event.pointerId !== drag.id) return;
+  if (event.buttons === 0) { endDrag(event); return; } // released outside the row
+  const distance = event.clientX - drag.x;
+  if (!drag.moved) {
+    if (Math.abs(distance) < DRAG_START) return;
+    drag.moved = true;
+    carousel.setPointerCapture(event.pointerId); // only now: capturing earlier would take the card's click
+    carousel.classList.add('dragging');
+  }
+  layoutCards(distance / (cards[0].offsetWidth * CARD_SPACING));
+});
+carousel.addEventListener('pointerup', endDrag);
+carousel.addEventListener('pointercancel', endDrag);
+
+cards.forEach((card, i) => {
+  card.addEventListener('click', (event) => {
+    if (swiped && event.detail > 0) return; // detail is 0 for keyboard clicks
+    if (i !== centred) centre(i);
+    else if (card.getAttribute('aria-disabled') !== 'true') enterWorld();
+  });
+});
+
+window.addEventListener('keydown', (event) => {
+  if (chosen || landing.inert) return;
+  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+    event.preventDefault();
+    centre(centred + (event.key === 'ArrowRight' ? 1 : -1));
+    cards[centred].focus({ preventScroll: true }); // so that Enter picks the card in the middle
+  } else if (event.key === 'Enter' && !event.target.closest('button')) {
+    cards[centred].click();
+  }
+});
+
+// ───────────────────────── Entering and leaving ───────────────────
+const SCENE_FADE = 600;   // ms; matches the canvas transition
+const CAMERA_MOVE = 900;  // ms; matches the #camera transitions
+let worldRun = 0;         // counts departures, so that slow loads can tell the user has left
+
+// The only world so far is the one already drawn behind the landing screen
+function enterWorld() {
+  if (chosen) return;
+  chosen = true;
+  landing.inert = true;
+  landing.classList.add('leaving');
+  document.body.classList.remove('leaving-world');
+  cameraNote.hidden = true;
+  cameraBox.classList.add('pip', 'dive');
+  cameraStream?.getVideoTracks()[0].applyConstraints(SMALL_VIDEO).catch(() => {});
+  setTimeout(() => {
+    exploring = true;
+    landing.hidden = true;
+    cameraBox.classList.remove('dive');
+    document.body.classList.remove('landing-open');
+    backButton.hidden = false;
+    showCamera();
+  }, CAMERA_MOVE);
+}
+
+function leaveWorld() {
+  if (!exploring) return; // also ignores repeated taps while fading
+  exploring = false;      // zoom input stops at once
+  worldRun += 1;
+  backButton.hidden = true;
+  cancelHands();
+  zoomButtons?.releaseAll();
+  soundscape.setOn(false);
+  soundToggle.textContent = '🔇';
+  soundToggle.setAttribute('aria-pressed', 'false');
+  document.body.classList.add('landing-open', 'leaving-world');
+  showCamera();
+  setTimeout(() => {
+    zoom.reset(); // only once the scene is out of sight
+    chosen = false;
+    landing.hidden = false;
+    void landing.offsetWidth; // apply the faded state first, so that removing it fades in
+    landing.classList.remove('leaving');
+    cameraBox.classList.remove('pip');
+    // Put the camera back the way the landing screen last had it
+    if (!wantCamera) stopCamera();
+    else if (cameraStream) cameraStream.getVideoTracks()[0].applyConstraints(LARGE_VIDEO).catch(() => {});
+    else if (!cameraRequesting) startCamera();
+    showCamera();
+    setTimeout(() => { landing.inert = false; }, CAMERA_MOVE);
+  }, SCENE_FADE);
+}
+
+backButton.addEventListener('click', () => {
+  backButton.blur();
+  leaveWorld();
+});
+
+layoutCards();
 
 function monitorInput(rawDelta) {
   if (rawDelta < 0.5) {
@@ -723,13 +1090,14 @@ function animate(time) {
   const delta = Math.min(rawDelta, MAX_DELTA);
 
   const adapterIntent = input.read(delta).zoomIntent; // always read, so that hand tracking keeps running
-  const zoomIntent = zoomButtons?.read(delta) || adapterIntent;
+  const buttonIntent = zoomButtons?.read(delta);
+  const zoomIntent = exploring ? buttonIntent || adapterIntent : 0; // nothing zooms behind the landing screen
   zoom.consume(zoomIntent, delta);
   sceneManager.frame(zoom.currentId, zoom.targetId, zoom.transitionProgress, delta, zoomIntent);
   updateSound(delta);
   ui.update(zoom, rawDelta);
   monitorInput(rawDelta);
-  perf?.frame(rawDelta, zoom, hands !== null);
+  if (exploring) perf?.frame(rawDelta, zoom, hands !== null);
 }
 requestAnimationFrame(animate);
 // After the first frame, so the page shows at once

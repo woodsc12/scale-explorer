@@ -56,10 +56,10 @@ function openness(points, aspect) {
 }
 
 export class HandsAdapter {
-  constructor({ onLost } = {}) {
+  constructor({ onLost, stream = null } = {}) {
     this.onLost = onLost;                     // called if the camera disappears
     this.landmarker = null;
-    this.stream = null;
+    this.stream = stream;                     // optional camera stream; this adapter owns it and stops it
     this.video = null;
     this.detectHz = DETECT_HZ;
     this.lastDetect = -Infinity;
@@ -85,7 +85,7 @@ export class HandsAdapter {
 
   async init() {
     // Camera first: if permission is refused, nothing else gets downloaded
-    this.stream = await navigator.mediaDevices.getUserMedia({
+    this.stream ??= await navigator.mediaDevices.getUserMedia({
       video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 }, facingMode: 'user' },
       audio: false,
     });
@@ -238,7 +238,7 @@ export class HandsStatus {
     // Shown once per activation: a new HandsStatus is created each time hands are enabled
     this.hint = document.createElement('div');
     this.hint.textContent = 'Push/pull your hand to zoom | Close fist to reposition';
-    this.hint.style.cssText = 'position:fixed;top:58px;right:8px;padding:4px 8px;font:12px system-ui,sans-serif;'
+    this.hint.style.cssText = 'position:fixed;top:150px;right:8px;padding:4px 8px;font:12px system-ui,sans-serif;'
       + 'color:#fff;background:rgba(0,0,0,0.55);pointer-events:none;transition:opacity 1s';
     document.body.appendChild(this.hint);
     this.hintTimer = setTimeout(() => { this.hint.style.opacity = 0; }, HINT_SECONDS * 1000);
